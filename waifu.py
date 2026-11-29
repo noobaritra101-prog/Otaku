@@ -564,9 +564,31 @@ def _dup_lines(groups: list[list], limit: int = 25) -> list[str]:
     return out
 
 
-@router.message(Command("dupids", "dupchars"))
+@router.message(Command("dupids"))
 async def dupids_cmd(m: Message):
-    """Characters that exist more than once under different IDs (same name and series, or same picture)."""
+    """Characters that share the same ID (two different characters stored under one ID)."""
+    if not await allowed(m.from_user.id if m.from_user else None):
+        return
+    groups, enforced = await db.duplicate_ids()
+    if not groups:
+        note = "" if enforced else "\nNote: the characters table does not enforce unique IDs."
+        return await notice(m, "Same IDs", "No two characters share an ID." + note)
+    lines = []
+    for g in groups[:20]:
+        lines.append(f"<b>ID {g[0]['char_id']}</b>")
+        for r in g[:8]:
+            lines.append(f"row <code>{r['rid']}</code> : {escape(r['name'])} ({escape(r['anime'])}), {escape(r['rarity'])}")
+    if len(groups) > 20:
+        lines.append(f"and {len(groups) - 20} more IDs")
+    await m.reply(f"<b>IDs used by more than one character ({len(groups)})</b>\n<blockquote expandable>"
+                  + "\n".join(lines) + "</blockquote>\n"
+                  "Move one with /setid old new row. The row stays with its character, the others keep the old ID. "
+                  "Free IDs: /gaps.")
+
+
+@router.message(Command("dupchars"))
+async def dupchars_cmd(m: Message):
+    """Same character uploaded more than once under different IDs (same name and series, or same picture)."""
     if not await allowed(m.from_user.id if m.from_user else None):
         return
     same_name, same_file = await db.duplicate_characters()
@@ -579,22 +601,25 @@ async def dupids_cmd(m: Message):
     if same_file:
         parts.append(f"Same picture ({len(same_file)})\n<blockquote expandable>"
                      + "\n".join(_dup_lines(same_file)) + "</blockquote>")
-    parts.append("Change an ID with /setid old new. Delete one with the /edit panel.")
     await m.reply("\n".join(parts))
 
 
 @router.message(Command("setid", "changeid"), F.from_user.id.in_(TOP))
 async def setid_cmd(m: Message, command: CommandObject):
-    """/setid 120 45 : the character with ID 120 becomes ID 45 (must be free; see /gaps)."""
+    """/setid 120 45 : ID 120 becomes 45 (must be free, see /gaps).
+    /setid 120 45 987 : when 120 is shared, move only the character on row 987 (see /dupids)."""
     args = (command.args or "").split()
-    if len(args) != 2 or not all(a.isdigit() for a in args):
-        return await notice(m, "Usage", "/setid old_id new_id\nExample: /setid 120 45\nFree IDs are listed by /gaps.")
+    if len(args) not in (2, 3) or not all(a.isdigit() for a in args):
+        return await notice(m, "Usage", "/setid old_id new_id\n/setid old_id new_id row (when /dupids shows the ID twice)\n"
+                                        "Free IDs are listed by /gaps.")
     old, new = int(args[0]), int(args[1])
-    err = await db.change_char_id(old, new)
+    row = int(args[2]) if len(args) == 3 else None
+    err = await db.change_char_id(old, new, row)
     if err:
         return await notice(m, "Not changed", err)
     c = await db.get_character(new)
-    await notice(m, "ID changed", f"{c['name']} is now ID {new} (was {old}). Collections, drops and favorites are updated.")
+    extra = "" if row is None else " The other character keeps the old ID and its owners."
+    await notice(m, "ID changed", f"{c['name']} is now ID {new} (was {old}).{extra}")
     if c:
         await sync_db_post(m.bot, c)
 

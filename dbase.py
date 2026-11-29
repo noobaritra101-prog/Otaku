@@ -1082,25 +1082,54 @@ async def duplicate_characters() -> tuple[list[list], list[list]]:
     return same_name, same_file
 
 
-async def change_char_id(old: int, new: int) -> str | None:
-    """Move character `old` to the free ID `new`, everywhere it is used (collections, active drops, daily shop,
-    favorites). Returns None on success, else the reason it was refused."""
+async def duplicate_ids() -> tuple[list[list], bool]:
+    """(groups, enforced): groups of 2+ character rows that share the same char_id, each row with its table rowid
+    (`rid`). `enforced` is False when the table has no PRIMARY KEY on char_id (old database), so IDs can collide."""
+    async with _db.execute("PRAGMA table_info(characters)") as cur:
+        enforced = any(r["name"] == "char_id" and r["pk"] for r in await cur.fetchall())
+    async with _db.execute(
+        "SELECT rowid AS rid, char_id, name, anime, rarity, sub_rarity FROM characters "
+        "WHERE char_id IN (SELECT char_id FROM characters GROUP BY char_id HAVING COUNT(*) > 1) "
+        "ORDER BY char_id, rowid") as cur:
+        rows = await cur.fetchall()
+    groups: dict[int, list] = {}
+    for r in rows:
+        groups.setdefault(r["char_id"], []).append(r)
+    return list(groups.values()), enforced
+
+
+async def change_char_id(old: int, new: int, row: int | None = None) -> str | None:
+    """Move a character from ID `old` to the free ID `new`. Returns None on success, else the reason it was refused.
+
+    Normal case: also moves collections, active drops, the daily shop and favorites to the new ID.
+    When several characters share `old`, `row` (the rowid shown by /dupids) picks the one to move; the others keep
+    the old ID and all records that point at it (a record cannot tell which of them it meant)."""
     if new <= 0 or old == new:
         return "The new ID must be a positive number different from the old one."
-    if not await get_character(old):
+    async with _db.execute("SELECT rowid AS rid FROM characters WHERE char_id=?", (old,)) as cur:
+        holders = [r["rid"] for r in await cur.fetchall()]
+    if not holders:
         return f"Character {old} does not exist."
-    if await get_character(new):
-        return f"ID {new} is already used by another character."
-    for table in ("collection", "drops", "shop_offers"):
-        async with _db.execute(f"SELECT COUNT(*) FROM {table} WHERE char_id=?", (new,)) as cur:
-            if (await cur.fetchone())[0]:
-                return f"ID {new} still has leftover records in {table}; pick another ID."
+    shared = len(holders) > 1
+    if shared and row is None:
+        return f"ID {old} is shared by {len(holders)} characters. Add the row number from /dupids: /setid {old} {new} row"
+    if row is not None and row not in holders:
+        return f"Row {row} does not have ID {old}."
+    async with _db.execute("SELECT COUNT(*) FROM characters WHERE char_id=?", (new,)) as cur:
+        if (await cur.fetchone())[0]:
+            return f"ID {new} is already used by another character."
+    if not shared:
+        for table in ("collection", "drops", "shop_offers"):
+            async with _db.execute(f"SELECT COUNT(*) FROM {table} WHERE char_id=?", (new,)) as cur:
+                if (await cur.fetchone())[0]:
+                    return f"ID {new} still has leftover records in {table}; pick another ID."
     try:
-        await _db.execute("UPDATE characters SET char_id=? WHERE char_id=?", (new, old))
-        await _db.execute("UPDATE collection SET char_id=? WHERE char_id=?", (new, old))
-        await _db.execute("UPDATE drops SET char_id=? WHERE char_id=?", (new, old))
-        await _db.execute("UPDATE shop_offers SET char_id=? WHERE char_id=?", (new, old))
-        await _db.execute("UPDATE users SET favorite_id=? WHERE favorite_id=?", (new, old))
+        await _db.execute("UPDATE characters SET char_id=? WHERE rowid=?", (new, row if shared else holders[0]))
+        if not shared:
+            await _db.execute("UPDATE collection SET char_id=? WHERE char_id=?", (new, old))
+            await _db.execute("UPDATE drops SET char_id=? WHERE char_id=?", (new, old))
+            await _db.execute("UPDATE shop_offers SET char_id=? WHERE char_id=?", (new, old))
+            await _db.execute("UPDATE users SET favorite_id=? WHERE favorite_id=?", (new, old))
         await _db.commit()
     except Exception:
         await _db.rollback()
