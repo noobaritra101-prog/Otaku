@@ -553,6 +553,52 @@ async def mergeseries_cmd(m: Message, command: CommandObject):
         await asyncio.sleep(0.5)
 
 
+# ───────────── duplicate characters / change ID ─────────────
+def _dup_lines(groups: list[list], limit: int = 25) -> list[str]:
+    out = []
+    for g in groups[:limit]:
+        ids = ", ".join(f"<code>{r['char_id']}</code>" for r in g[:12])
+        out.append(f"{escape(g[0]['name'])} ({escape(g[0]['anime'])}): {ids}")
+    if len(groups) > limit:
+        out.append(f"and {len(groups) - limit} more groups")
+    return out
+
+
+@router.message(Command("dupids", "dupchars"))
+async def dupids_cmd(m: Message):
+    """Characters that exist more than once under different IDs (same name and series, or same picture)."""
+    if not await allowed(m.from_user.id if m.from_user else None):
+        return
+    same_name, same_file = await db.duplicate_characters()
+    if not same_name and not same_file:
+        return await notice(m, "Duplicates", "No duplicate characters found.")
+    parts = ["<b>Duplicate characters</b>"]
+    if same_name:
+        parts.append(f"Same name and series ({len(same_name)})\n<blockquote expandable>"
+                     + "\n".join(_dup_lines(same_name)) + "</blockquote>")
+    if same_file:
+        parts.append(f"Same picture ({len(same_file)})\n<blockquote expandable>"
+                     + "\n".join(_dup_lines(same_file)) + "</blockquote>")
+    parts.append("Change an ID with /setid old new. Delete one with the /edit panel.")
+    await m.reply("\n".join(parts))
+
+
+@router.message(Command("setid", "changeid"), F.from_user.id.in_(TOP))
+async def setid_cmd(m: Message, command: CommandObject):
+    """/setid 120 45 : the character with ID 120 becomes ID 45 (must be free; see /gaps)."""
+    args = (command.args or "").split()
+    if len(args) != 2 or not all(a.isdigit() for a in args):
+        return await notice(m, "Usage", "/setid old_id new_id\nExample: /setid 120 45\nFree IDs are listed by /gaps.")
+    old, new = int(args[0]), int(args[1])
+    err = await db.change_char_id(old, new)
+    if err:
+        return await notice(m, "Not changed", err)
+    c = await db.get_character(new)
+    await notice(m, "ID changed", f"{c['name']} is now ID {new} (was {old}). Collections, drops and favorites are updated.")
+    if c:
+        await sync_db_post(m.bot, c)
+
+
 # ───────────── /botsadmins (owner only, rich, HTML fallback) ─────────────
 def mention_md(user_id: int, name: str) -> str:
     return f"[{esc(name)}](tg://user?id={user_id})"

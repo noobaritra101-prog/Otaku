@@ -206,3 +206,17 @@ SHOP_SLOTS = [("Rare", 1), ("Premium", 1), ("Legendary", 1)]
 SHOP_SUNDAY_SLOTS = [("Mythic", 1), ("Celestial", 1)]   # only on Sunday, gone when Sunday ends
 SHOP_UTC_OFFSET_MIN = 0            # the shop day (reset + "Sunday") follows this UTC offset: 0 = UTC (midnight UTC), 330 = India (IST)
 SHOP_BANNER = "https://i.ibb.co/3yrzHKTg/file-000000009cec82119ae43142c8e19852.png"   # picture on top of /shop ("" = none)
+
+
+# ───────────── Logs (logs.py) ─────────────
+# Forum group (public username, without @) where the bot posts activity logs. The bot must be admin and able to post.
+LOG_GROUP = "otlog_s"
+# Topic (thread) id of every log type: the number at the end of the topic link, https://t.me/otlog_s/<id>
+LOG_TOPICS = {
+    "exo": 2,
+    "drop": 3,
+    "add_group": 4,
+    "remove_group": 4,
+    "nex_send": 5,
+    "gift": 6,
+}

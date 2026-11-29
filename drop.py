@@ -6,7 +6,6 @@ Drops
 - /bind <name>: first correct name wins the card. The result is a rich message (HTML fallback) with a
   View Collection button.
 - /setdrop: group admins change the interval with a rich panel: [minus] [number] [plus] (range and step in config).
-- /dropnow: owner / co-owners, forces a drop (testing).
 
 Collection actions
 - /fav ID: choose the favorite shown on top of /harem (Confirm / Cancel).
@@ -42,6 +41,7 @@ from aiogram.types import (
 )
 
 import dbase as db
+import logs
 import richmsg
 import waifu
 from configaration import (
@@ -197,6 +197,9 @@ async def send_drop(bot, chat_id: int, thread: int | None, st: ChatState) -> boo
             return False
         replaced = await db.swap_drop(chat_id, old["char_id"] if old else None, c["char_id"], msg.message_id)
         st.last_char = c["char_id"]
+        logs.log(bot, "drop", logs.block(
+            "Drop", f"Group : {await logs.chat_line_by_id(chat_id)}",
+            f"Character : {escape(card_line(c))}", f"Character ID : {c['char_id']}"))
         if old and replaced:
             try:
                 await bot.edit_message_caption(
@@ -387,6 +390,11 @@ async def bind_cmd(m: Message, command: CommandObject):
         await db.add_nex(u.id, DROP_DUP_NEX)
     secs = max(0, int(time.time()) - d["dropped_at"])
     await send_result(m, result_md(u, c, qty, secs), result_html(u, c, qty, secs))
+    logs.log(m.bot, "drop", logs.block(
+        "Drop bound", f"Group : {logs.chat_line(m.chat.id, m.chat.title, m.chat.username)}",
+        f"User : {logs.user_link(u.id, u.first_name, u.username)}",
+        f"Character : {escape(card_line(c))}", f"Character ID : {c['char_id']}",
+        f"Time taken : {fmt_speed(secs)}", f"Copies owned : {qty}"))
 
 
 # ───────────── /setdrop ─────────────
@@ -522,14 +530,6 @@ async def setdrop_cb(call: CallbackQuery):
                 pass
         return await call.answer(f"Saved: a character drops every {st.every} messages.", show_alert=True)
     await call.answer()
-
-
-# ───────────── /dropnow (owner and co-owners, for testing) ─────────────
-@router.message(Command("dropnow"), F.chat.type.in_(GROUPS), F.from_user.id.in_(waifu.TOP))
-async def dropnow_cmd(m: Message):
-    st = await state_of(m.chat)
-    if not await send_drop(m.bot, m.chat.id, topic_id(m), st):
-        await notice(m, "Drop", "Could not drop. Check that characters exist and the log for details.")
 
 
 # ───────────── shared: character picture + rich caption ─────────────
@@ -776,6 +776,11 @@ async def gift_cb(call: CallbackQuery):
         call, c, "Gift sent",
         f"{mention_md(uid, call.from_user.first_name)} gifted **{esc(card_line(c))}** to {mention_md(tid, to_name)}",
         f"{mention(uid, call.from_user.first_name)} gifted {escape(card_line(c))} to {mention(tid, to_name)}")
+    logs.log(call.bot, "gift", logs.block(
+        "Gift", f"From : {logs.user_link(uid, call.from_user.first_name, call.from_user.username)}",
+        f"To : {logs.user_link(tid, to_name)}",
+        f"Character : {escape(card_line(c))}", f"Character ID : {cid}",
+        f"Group : {logs.chat_line(call.message.chat.id, call.message.chat.title, call.message.chat.username)}"))
     await call.answer()
 
 
@@ -869,6 +874,15 @@ async def exo_cb(call: CallbackQuery):
         f"{mention_md(bid, call.from_user.first_name)} gave **{esc(card_line(b))}**",
         f"{mention(aid, a_name)} gave {escape(card_line(a))}\n"
         f"{mention(bid, call.from_user.first_name)} gave {escape(card_line(b))}")
+    logs.log(call.bot, "exo", logs.block(
+        "Exchange",
+        f"Player 1 : {logs.user_link(aid, a_name)}",
+        f"Gave : {escape(card_line(a))}",
+        f"Character ID : {ca}",
+        f"Player 2 : {logs.user_link(bid, call.from_user.first_name, call.from_user.username)}",
+        f"Gave : {escape(card_line(b))}",
+        f"Character ID : {cb}",
+        f"Group : {logs.chat_line(call.message.chat.id, call.message.chat.title, call.message.chat.username)}"))
     await call.answer("Exchanged")
 
 

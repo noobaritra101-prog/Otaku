@@ -1,4 +1,5 @@
 import asyncio
+import unicodedata
 import logging
 import sqlite3
 import time
@@ -228,6 +229,46 @@ async def stats() -> tuple[int, int, int]:
     ) as cur:
         r = await cur.fetchone()
     return r[0], r[1], r[2]
+
+
+async def full_stats() -> dict:
+    """Numbers for the owner /stats. 'Today' is the current UTC day."""
+    now = int(time.time())
+    t0 = now - now % 86400          # start of today (UTC)
+    y0 = t0 - 86400                 # start of yesterday
+    w0 = now - 7 * 86400
+    m0 = now - 30 * 86400
+
+    async def one(sql: str, *args) -> int:
+        async with _db.execute(sql, args) as cur:
+            return (await cur.fetchone())[0] or 0
+
+    st = {
+        "users": await one("SELECT COUNT(*) FROM users"),
+        "users_today": await one("SELECT COUNT(*) FROM users WHERE joined_at >= ?", t0),
+        "users_yesterday": await one("SELECT COUNT(*) FROM users WHERE joined_at >= ? AND joined_at < ?", y0, t0),
+        "users_7d": await one("SELECT COUNT(*) FROM users WHERE joined_at >= ?", w0),
+        "users_30d": await one("SELECT COUNT(*) FROM users WHERE joined_at >= ?", m0),
+        "collectors": await one("SELECT COUNT(DISTINCT user_id) FROM collection"),
+        "daily_24h": await one("SELECT COUNT(*) FROM users WHERE last_daily >= ?", now - 86400),
+        "nex_total": await one("SELECT SUM(nex) FROM users"),
+        "chats": await one("SELECT COUNT(*) FROM chats"),
+        "chats_today": await one("SELECT COUNT(*) FROM chats WHERE added_at >= ?", t0),
+        "chats_yesterday": await one("SELECT COUNT(*) FROM chats WHERE added_at >= ? AND added_at < ?", y0, t0),
+        "chats_7d": await one("SELECT COUNT(*) FROM chats WHERE added_at >= ?", w0),
+        "chats_drop_on": await one("SELECT COUNT(*) FROM chats WHERE drop_enabled=1"),
+        "chars": await one("SELECT COUNT(*) FROM characters"),
+        "chars_today": await one("SELECT COUNT(*) FROM characters WHERE added_at >= ?", t0),
+        "chars_7d": await one("SELECT COUNT(*) FROM characters WHERE added_at >= ?", w0),
+        "series": await one("SELECT COUNT(DISTINCT LOWER(anime)) FROM characters"),
+        "copies": await one("SELECT SUM(qty) FROM collection"),
+        "owned_unique": await one("SELECT COUNT(DISTINCT char_id) FROM collection"),
+        "drops_live": await one("SELECT COUNT(*) FROM drops"),
+        "admins": await one("SELECT COUNT(*) FROM admins"),
+    }
+    async with _db.execute("SELECT rarity, COUNT(*) FROM characters GROUP BY rarity") as cur:
+        st["by_rarity"] = {r[0]: r[1] for r in await cur.fetchall()}
+    return st
 
 
 # ---------- currency (Nex) ----------
@@ -1019,6 +1060,52 @@ async def rename_series(old_spellings: list[str], new: str) -> list[int]:
         await _db.execute(f"UPDATE characters SET anime=? WHERE anime IN ({marks})", (new, *old_spellings))
         await _db.commit()
     return ids
+
+
+# ---------- duplicate characters / change ID ----------
+def _norm(s: str) -> str:
+    return "".join(ch for ch in unicodedata.normalize("NFKC", s or "").lower() if ch.isalnum())
+
+
+async def duplicate_characters() -> tuple[list[list], list[list]]:
+    """(same name and series, same picture): groups of 2+ character rows that look like the same card.
+    A character ID itself can never repeat (it is the table's primary key), so duplicates are found by content."""
+    async with _db.execute("SELECT char_id, name, anime, rarity, sub_rarity, file_id FROM characters ORDER BY char_id") as cur:
+        rows = await cur.fetchall()
+    by_name: dict[tuple, list] = {}
+    by_file: dict[str, list] = {}
+    for r in rows:
+        by_name.setdefault((_norm(r["name"]), _norm(r["anime"])), []).append(r)
+        by_file.setdefault(r["file_id"], []).append(r)
+    same_name = [g for g in by_name.values() if len(g) > 1]
+    same_file = [g for g in by_file.values() if len(g) > 1]
+    return same_name, same_file
+
+
+async def change_char_id(old: int, new: int) -> str | None:
+    """Move character `old` to the free ID `new`, everywhere it is used (collections, active drops, daily shop,
+    favorites). Returns None on success, else the reason it was refused."""
+    if new <= 0 or old == new:
+        return "The new ID must be a positive number different from the old one."
+    if not await get_character(old):
+        return f"Character {old} does not exist."
+    if await get_character(new):
+        return f"ID {new} is already used by another character."
+    for table in ("collection", "drops", "shop_offers"):
+        async with _db.execute(f"SELECT COUNT(*) FROM {table} WHERE char_id=?", (new,)) as cur:
+            if (await cur.fetchone())[0]:
+                return f"ID {new} still has leftover records in {table}; pick another ID."
+    try:
+        await _db.execute("UPDATE characters SET char_id=? WHERE char_id=?", (new, old))
+        await _db.execute("UPDATE collection SET char_id=? WHERE char_id=?", (new, old))
+        await _db.execute("UPDATE drops SET char_id=? WHERE char_id=?", (new, old))
+        await _db.execute("UPDATE shop_offers SET char_id=? WHERE char_id=?", (new, old))
+        await _db.execute("UPDATE users SET favorite_id=? WHERE favorite_id=?", (new, old))
+        await _db.commit()
+    except Exception:
+        await _db.rollback()
+        raise
+    return None
 
 
 # ---------- website API (webapi.py) ----------
