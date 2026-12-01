@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from datetime import datetime, timezone
 from html import escape
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, Router, F
@@ -360,7 +361,11 @@ async def daily_cmd(m: Message):
         await db.upsert_user(u.id, u.username, u.first_name)
         bonus, uname = await bio_has_bot(m.bot, u.id)
         amount = DAILY_BIO_AMOUNT if bonus else DAILY_AMOUNT
-        ok, balance, left = await db.claim_daily(u.id, amount, DAILY_COOLDOWN)
+        # daily resets at 00:00 UTC: claimable again once the last claim is older than today's UTC midnight
+        now_utc = datetime.now(timezone.utc)
+        since_midnight = int((now_utc - now_utc.replace(hour=0, minute=0, second=0, microsecond=0)).total_seconds())
+        ok, balance, _ = await db.claim_daily(u.id, amount, max(1, since_midnight))
+        left = 86400 - since_midnight
     except Exception:
         log.exception("/daily database error")
         return await notice(m, "Something went wrong", "Try again in a moment.")
@@ -391,27 +396,69 @@ async def daily_cmd(m: Message):
     await reply_rich(m, md, html)
 
 
+# ───────────── /help ─────────────
+HELP_USER = (
+    ("daily", "Claim your daily Nex"),
+    ("mynex", "Check your Nex balance"),
+    ("ngive", "Send Nex to a player (reply)"),
+    ("harem", "View your collection"),
+    ("fav", "Set a favorite character"),
+    ("gift", "Gift a character (reply)"),
+    ("exo", "Exchange characters (reply)"),
+    ("sort", "Change collection sorting"),
+    ("search", "Find a character by name, series or ID"),
+    ("waifuverse", "Browse all series"),
+    ("rarity", "See the rarity list"),
+    ("shop", "Daily character shop"),
+    ("oweb", "Open the mini app"),
+    ("topplayers", "Top collectors"),
+    ("topwho", "Top Who Am I players"),
+    ("topscramble", "Top Scramble players"),
+    ("mines", "Play Mines"),
+    ("slot", "Play the slot machine"),
+    ("whoami", "Guess the character (groups)"),
+    ("bind", "Claim a dropped character (groups)"),
+    ("setdrop", "Set drop frequency (group admins)"),
+    ("stats", "Bot stats"),
+)
+HELP_ADMIN = (
+    ("upload", "Upload a character"),
+    ("edit", "Edit or delete a character"),
+    ("uploaded", "List uploaded characters"),
+    ("gaps", "Show missing character IDs"),
+    ("dupes", "Find similar series"),
+    ("dupids", "Find shared character IDs"),
+    ("dupchars", "Find duplicate characters"),
+    ("cancel", "Cancel a pending edit"),
+    ("addadmin", "Add a bot admin"),
+    ("rmadmin", "Remove a bot admin"),
+    ("mergeseries", "Merge two series"),
+)
+
+
+@router.message(Command("help"))
+async def help_cmd(m: Message):
+    """Everyone sees the player commands. Bot admins (owner, co-owners, /addadmin) also see the admin section."""
+    uid = m.from_user.id if m.from_user else None
+    try:
+        is_admin = await waifu.allowed(uid)
+    except Exception:
+        log.exception("/help admin check failed")
+        is_admin = False
+
+    def section(title: str, items) -> tuple[str, str]:
+        md = f"### {esc(title)}\n" + "\n".join(f"> /{c} - {esc(d)}" for c, d in items)
+        html = f"<b>{escape(title)}</b>\n<blockquote>" + "\n".join(f"/{c} - {escape(d)}" for c, d in items) + "</blockquote>"
+        return md, html
+
+    parts = [section("Commands", HELP_USER)]
+    if is_admin:
+        parts.append(section("Admin commands", HELP_ADMIN))
+    await reply_rich(m, f"## {esc(BOT_NAME)} help\n\n" + "\n\n".join(p[0] for p in parts),
+                     f"<b>{escape(BOT_NAME)} help</b>\n\n" + "\n".join(p[1] for p in parts))
+
+
 # ───────────── owner commands ─────────────
-@router.message(Command("setstart"), F.from_user.id == OWNER_ID)
-async def set_start(m: Message):
-    r = m.reply_to_message
-    if not r:
-        return await notice(m, "Usage", "Reply to a photo, video or GIF with /setstart")
-
-    if r.video:
-        kind, fid = "video", r.video.file_id
-    elif r.animation:
-        kind, fid = "animation", r.animation.file_id
-    elif r.photo:
-        kind, fid = "photo", r.photo[-1].file_id
-    else:
-        return await notice(m, "Unsupported media", "Reply to a photo, video or GIF.")
-
-    await db.set_setting("start_file_id", fid)
-    await db.set_setting("start_type", kind)
-    await notice(m, "Start media updated", f"Type: {kind}. Send /start to preview.")
-
-
 def _growth(today: int, yesterday: int) -> str:
     diff = today - yesterday
     if yesterday:

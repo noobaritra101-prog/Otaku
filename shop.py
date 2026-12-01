@@ -301,21 +301,3 @@ async def shop_cb(call: CallbackQuery):
         log.exception("/shop callback failed (%s)", call.data)
         await call.answer("Something went wrong.", show_alert=True)
 
-
-@router.message(Command("setshop"), F.from_user.id.in_({OWNER_ID, *CO_OWNERS}))
-async def set_shop(m: Message):
-    """Reply to a photo / video / GIF to use it as the /shop picture (stored as a file_id)."""
-    r = m.reply_to_message
-    if not r:
-        return await notice(m, "Usage", "Reply to a photo, video or GIF with /setshop")
-    if r.video:
-        kind, fid = "video", r.video.file_id
-    elif r.animation:
-        kind, fid = "animation", r.animation.file_id
-    elif r.photo:
-        kind, fid = "photo", r.photo[-1].file_id
-    else:
-        return await notice(m, "Unsupported media", "Reply to a photo, video or GIF.")
-    await db.set_setting("shop_file_id", fid)
-    await db.set_setting("shop_type", kind)
-    await notice(m, "Shop picture updated", f"Type: {kind}. Send /shop to preview.")

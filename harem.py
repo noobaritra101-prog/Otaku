@@ -8,12 +8,11 @@
   person who used the command.
 - Fallback: photo with an HTML caption, then plain text.
 
-Also here: the leaderboards /topplayers and /topwho and their media commands /settplayer and /settppwho.
+Also here: the leaderboards /topplayers, /topwho and /topscramble.
 - Rich message with the board's picture / video / GIF on top (a media block) and a numbered list inside a quote
   of the top TOPPLAYERS_COUNT. /topplayers has buttons Nex and Collection; /topwho has row 1 Total Games and
   Fastest, row 2 Correct guess. The same message is edited. Only the person who used the command can press them.
 - Fallbacks: rich + media, rich, HTML media caption, HTML text; each with coloured then plain buttons.
-- /settplayer and /settppwho (owner and co-owners): reply to a photo / video / GIF, stored as a file_id in settings.
 """
 import json
 import logging
@@ -215,7 +214,6 @@ async def harem_cb(call: CallbackQuery):
 # ═════════════ leaderboards: /topplayers and /topwho ═════════════
 # One piece of code, two boards (callback prefix tp / tw). Heading `# Title : ==Category==`, a numbered list in a
 # quote (`Name - value`) with `Your Rank : N` in a quote inside it, a divider at the bottom. No table.
-# /settplayer and /settppwho (owner and co-owners) set the picture / video / GIF shown on top of each board.
 SYM = CURRENCY_SYMBOL
 BOARDS = {
     "tp": {"title": "Top Player", "media": "topplayers",
@@ -412,44 +410,10 @@ async def top_cb(call: CallbackQuery):
     await call.answer()
 
 
-# ───────────── /settplayer and /settppwho (owner and co-owners) ─────────────
-async def _set_board_media(m: Message, pfx: str, cmd: str) -> None:
-    r = m.reply_to_message
-    if not r:
-        return await notice(m, "Usage", f"Reply to a photo, video or GIF with /{cmd}")
-    if r.video:
-        kind, fid = "video", r.video.file_id
-    elif r.animation:
-        kind, fid = "animation", r.animation.file_id
-    elif r.photo:
-        kind, fid = "photo", r.photo[-1].file_id
-    else:
-        return await notice(m, "Unsupported media", "Reply to a photo, video or GIF.")
-    key = BOARDS[pfx]["media"]
-    await db.set_setting(f"{key}_file_id", fid)
-    await db.set_setting(f"{key}_type", kind)
-    await notice(m, "Leaderboard media updated", f"Type: {kind}. Send {CMD_NAME[pfx]} to preview.")
-
-
-@router.message(Command("settplayer"), F.from_user.id.in_({OWNER_ID, *CO_OWNERS}))
-async def set_tplayer(m: Message):
-    await _set_board_media(m, "tp", "settplayer")
-
-
-@router.message(Command("settppwho", "settopwho"), F.from_user.id.in_({OWNER_ID, *CO_OWNERS}))
-async def set_topwho(m: Message):
-    await _set_board_media(m, "tw", "settppwho")
-
-
-@router.message(Command("settpscramble", "settopscramble"), F.from_user.id.in_({OWNER_ID, *CO_OWNERS}))
-async def set_topscramble(m: Message):
-    await _set_board_media(m, "ts", "settpscramble")
-
-
 # ═════════════ /sort: how /harem shows your cards ═════════════
 # A settings panel (banner on top, one row of buttons per setting, edited in place). Nothing is listed here: the
 # choices are saved per user (settings key hsort:<uid>) and /harem reads them. Only the person who used /sort can press
-# the buttons. Banner: the picture set with /settsort (owner and co-owners), else SORT_BANNER_URL.
+# the buttons. Banner: SORT_BANNER_URL.
 SORT_BANNER_URL = "https://i.ibb.co/wFN3xJdf/file-00000000be148210ab7ea59ab223b5f1.png"
 SORT_DEFAULT = {"s": "most", "c": "id", "r": "all"}
 SORT_SERIES = {"most": "Most collected", "az": "A to Z", "new": "Newest"}
@@ -614,20 +578,3 @@ async def sort_cb(call: CallbackQuery):
                 log.debug("/sort edit failed (rich=%s styled=%s): %s", rich, styled, e)
     await call.answer(note)                                 # the choice is saved even if the panel could not refresh
 
-
-@router.message(Command("settsort"), F.from_user.id.in_({OWNER_ID, *CO_OWNERS}))
-async def set_sort_banner(m: Message):
-    r = m.reply_to_message
-    if not r:
-        return await notice(m, "Usage", "Reply to a photo, video or GIF with /settsort")
-    if r.video:
-        kind, fid = "video", r.video.file_id
-    elif r.animation:
-        kind, fid = "animation", r.animation.file_id
-    elif r.photo:
-        kind, fid = "photo", r.photo[-1].file_id
-    else:
-        return await notice(m, "Unsupported media", "Reply to a photo, video or GIF.")
-    await db.set_setting("sort_file_id", fid)
-    await db.set_setting("sort_type", kind)
-    await notice(m, "Sort banner updated", f"Type: {kind}. Send /sort to preview.")

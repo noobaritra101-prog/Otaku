@@ -67,6 +67,7 @@ class ChatState:
     enabled: bool
     count: int
     saved: int = 0
+    busy: bool = False                                        # a drop task is queued or running
     last_char: int | None = None
     seen: dict[int, float] = field(default_factory=dict)     # user id -> last counted time
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -221,6 +222,8 @@ async def _drop_task(bot, chat_id, thread, st) -> None:
         await send_drop(bot, chat_id, thread, st)
     except Exception:
         log.exception("drop crashed in %s", chat_id)
+    finally:
+        st.busy = False
 
 
 # ───────────── message counter ─────────────
@@ -249,7 +252,11 @@ class DropCounter(BaseMiddleware):
         if len(st.seen) > 500:
             st.seen = {m.from_user.id: now}
         st.count += 1
-        if st.count >= st.every and not st.lock.locked():
+        if st.count >= st.every and not st.busy:
+            # claim the drop and reset the counter right here (no await in between), so a second
+            # message arriving before the task starts cannot queue another drop
+            st.busy = True
+            st.count = st.saved = 0
             _spawn(_drop_task(m.bot, m.chat.id, topic_id(m), st))
         elif st.count - st.saved >= 10:
             st.saved = st.count

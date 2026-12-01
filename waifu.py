@@ -1,4 +1,4 @@
-"""Character management: /upload, /uploaded (rich, toggle List/Series/Rarity/Sub-rarity), /botsadmins, /edit (edit panel + delete), /addadmin, /rmadmin.
+"""Character management: /upload, /uploaded (rich, toggle List/Series/Rarity/Sub-rarity), /edit (edit panel + delete), /addadmin, /rmadmin.
 
 Own router: otaku.py only does `import waifu` and `dp.include_router(waifu.router)`.
 Every upload is also posted with the picture to the database group (DB_GROUP).
@@ -582,7 +582,6 @@ async def dupids_cmd(m: Message):
         lines.append(f"and {len(groups) - 20} more IDs")
     await m.reply(f"<b>IDs used by more than one character ({len(groups)})</b>\n<blockquote expandable>"
                   + "\n".join(lines) + "</blockquote>\n"
-                  "Move one with /setid old new row. The row stays with its character, the others keep the old ID. "
                   "Free IDs: /gaps.")
 
 
@@ -602,79 +601,6 @@ async def dupchars_cmd(m: Message):
         parts.append(f"Same picture ({len(same_file)})\n<blockquote expandable>"
                      + "\n".join(_dup_lines(same_file)) + "</blockquote>")
     await m.reply("\n".join(parts))
-
-
-@router.message(Command("setid", "changeid"), F.from_user.id.in_(TOP))
-async def setid_cmd(m: Message, command: CommandObject):
-    """/setid 120 45 : ID 120 becomes 45 (must be free, see /gaps).
-    /setid 120 45 987 : when 120 is shared, move only the character on row 987 (see /dupids)."""
-    args = (command.args or "").split()
-    if len(args) not in (2, 3) or not all(a.isdigit() for a in args):
-        return await notice(m, "Usage", "/setid old_id new_id\n/setid old_id new_id row (when /dupids shows the ID twice)\n"
-                                        "Free IDs are listed by /gaps.")
-    old, new = int(args[0]), int(args[1])
-    row = int(args[2]) if len(args) == 3 else None
-    err = await db.change_char_id(old, new, row)
-    if err:
-        return await notice(m, "Not changed", err)
-    c = await db.get_character(new)
-    extra = "" if row is None else " The other character keeps the old ID and its owners."
-    await notice(m, "ID changed", f"{c['name']} is now ID {new} (was {old}).{extra}")
-    if c:
-        await sync_db_post(m.bot, c)
-
-
-# ───────────── /botsadmins (owner only, rich, HTML fallback) ─────────────
-def mention_md(user_id: int, name: str) -> str:
-    return f"[{esc(name)}](tg://user?id={user_id})"
-
-
-async def person_parts(bot, uid: int) -> tuple[str, str]:
-    """(html mention, rich markdown mention) for a user id."""
-    name = await db.get_user_name(uid)
-    if not name:
-        try:
-            name = (await bot.get_chat(uid)).first_name
-        except Exception:
-            name = None
-    name = name or str(uid)
-    return mention(uid, name), mention_md(uid, name)
-
-
-@router.message(Command("botsadmins", "botsadmin", "botadmins", "botadmin"), F.from_user.id == OWNER_ID)
-async def bots_admins_cmd(m: Message):
-    bot = m.bot
-    owner = await person_parts(bot, OWNER_ID)
-    co = [await person_parts(bot, i) for i in CO_OWNERS if i != OWNER_ID]
-    ad = [await person_parts(bot, i) for i in await db.list_admins() if i not in TOP]
-
-    def quote_md(items) -> str:
-        return "\n".join(f"> {x[1]}" for x in items) if items else "> None"
-
-    def quote_html(items) -> str:
-        return "\n".join(x[0] for x in items) if items else "None"
-
-    md_text = (
-        "## Bot team\n\n"
-        f"### Owner\n{quote_md([owner])}\n\n"
-        f"### Co-owners\n{quote_md(co)}\n\n"
-        f"### Admins\n{quote_md(ad)}"
-    )
-    html_text = (
-        "<b>Bot team</b>\n\n"
-        f"<b>Owner</b>\n<blockquote>{quote_html([owner])}</blockquote>\n"
-        f"<b>Co-owners</b>\n<blockquote>{quote_html(co)}</blockquote>\n"
-        f"<b>Admins</b>\n<blockquote>{quote_html(ad)}</blockquote>"
-    )
-    if RICH_MESSAGES:
-        try:
-            await send_rich(bot, m.chat.id, md_text,
-                            message_thread_id=m.message_thread_id if m.is_topic_message else None,
-                            reply_to_message_id=m.message_id)
-            return
-        except Exception as e:
-            log.warning("rich /botsadmins failed, using HTML: %s", e)
-    await m.reply(html_text)
 
 
 # ───────────── /uploaded: rich list with List / Series / Rarity / Sub-rarity toggle ─────────────
