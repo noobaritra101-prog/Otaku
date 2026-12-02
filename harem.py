@@ -16,10 +16,12 @@ Also here: the leaderboards /topplayers, /topwho and /topscramble.
 """
 import json
 import logging
+import time
 from collections import defaultdict
 from html import escape
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.types import (
     CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters,
@@ -42,6 +44,55 @@ SERIES_PER_PAGE = 5
 MINIAPP_URL = "https://t.me/Otakunx_bot/otakuapp"
 CAPTION_MAX = 1000                  # Telegram caption limit is 1024 (fallback only)
 RAR_EMO = {n: e for n, e, *_ in RARITIES}
+
+
+# ═════════════ join gate: /harem and bind need membership of the main group ═════════════
+# Use require_join(m) in message handlers and require_join_cb(call) in button handlers. The bot must be in the group
+# (admin is safest) or Telegram may not let it check members. If the check itself fails the gate is skipped (fail-open).
+CHANNEL = "@otaku_main"
+CHANNEL_URL = "https://t.me/otaku_main"
+JOIN_CACHE_SECONDS = 600                # a confirmed member is not re-checked for 10 minutes
+_joined_ok: dict[int, float] = {}       # user id -> time until which the last successful check counts
+
+
+async def is_joined(bot: Bot, uid: int) -> bool:
+    now = time.monotonic()
+    if _joined_ok.get(uid, 0) > now:
+        return True
+    try:
+        cm = await bot.get_chat_member(CHANNEL, uid)
+    except TelegramAPIError as e:
+        log.warning("join check failed (is the bot in/admin of %s?): %s", CHANNEL, e)
+        return True                     # fail-open
+    joined = cm.status in ("creator", "administrator", "member") or (
+        cm.status == "restricted" and getattr(cm, "is_member", False))
+    if joined:
+        _joined_ok[uid] = now + JOIN_CACHE_SECONDS
+    else:
+        _joined_ok.pop(uid, None)
+    return joined
+
+
+def join_kb(styled: bool = True) -> InlineKeyboardMarkup:
+    btn = InlineKeyboardButton(text="Join Group", url=CHANNEL_URL, **({"style": "primary"} if styled else {}))
+    return InlineKeyboardMarkup(inline_keyboard=[[btn]])
+
+
+async def require_join(m: Message) -> bool:
+    """True if the sender may continue. Otherwise replies with a Join button and returns False."""
+    if not m.from_user or await is_joined(m.bot, m.from_user.id):
+        return True
+    text = "<b>Join our group first</b>\nJoin the group below to use this, then try again."
+    await with_styles(lambda s: m.reply(text, reply_markup=join_kb(s)))
+    return False
+
+
+async def require_join_cb(call: CallbackQuery) -> bool:
+    """Button version: shows a popup alert (a callback cannot open a link), returns False if not joined."""
+    if await is_joined(call.bot, call.from_user.id):
+        return True
+    await call.answer(f"Join our group ({CHANNEL}) first to use this, then try again.", show_alert=True)
+    return False
 
 
 def cut(s: str, n: int) -> str:
@@ -154,6 +205,8 @@ def keyboard(viewer: int, target: int, st: dict, styled: bool = True) -> InlineK
 async def harem_cmd(m: Message):
     viewer = m.from_user
     if not viewer:
+        return
+    if not await require_join(m):                       # must have joined @otaku_main
         return
     target = viewer                                     # replying to someone does not matter: always your own harem
     try:
