@@ -36,6 +36,7 @@ from configaration import (
     BOT_TOKEN, BOT_NAME, BOT_USERNAME, MAIN_GROUP, NEWS_CHANNEL, OWNER_ID, DROP_EVERY,
     RICH_MESSAGES, CAPTION_ABOVE_MEDIA, CURRENCY_NAME, CURRENCY_SYMBOL,
     DAILY_AMOUNT, DAILY_BIO_AMOUNT, DAILY_COOLDOWN, RARITIES, SUB_RARITIES, CO_OWNERS,
+    UPLOAD_REWARD_NEX,
 )
 
 router = Router()
@@ -430,11 +431,17 @@ HELP_SECTIONS = {
         ("bind", "Bind a spawned character"),
         ("setdrop", "Set drop frequency (group admins)"),
     )),
+    "upload": ("Upload", (
+        ("upload", f"Send your art as a character. Reply to a picture, video or GIF with: /upload Series | Name | Rarity | Sub-rarity. "
+                   f"Example: /upload Re:Zero | Rem | 4 | - (use - for no sub-rarity). "
+                   f"Admins check it, and you get {UPLOAD_REWARD_NEX} {CURRENCY_NAME} for every accepted upload"),
+        ("rarity", "See the rarity numbers and names to use"),
+    )),
     "other": ("Other", (
         ("oweb", "Open the mini app"),
     )),
 }
-HELP_ORDER = (("collection", "economy"), ("games", "leaderboard"), ("drops", "other"))
+HELP_ORDER = (("collection", "economy"), ("games", "leaderboard"), ("drops", "upload"), ("other",))
 
 
 def help_view(key: str) -> tuple[str, str]:
