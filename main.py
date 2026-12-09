@@ -440,21 +440,24 @@ HELP_ORDER = (("collection", "economy"), ("games", "leaderboard"), ("drops", "ot
 def help_view(key: str) -> tuple[str, str]:
     """(rich markdown, html) for the menu (key = 'main') or one section."""
     if key == "main" or key not in HELP_SECTIONS:
-        return (f"## {esc(BOT_NAME)} help\n\n> Pick a section with the buttons below.",
-                f"<b>{escape(BOT_NAME)} help</b>\n<blockquote>Pick a section with the buttons below.</blockquote>")
+        return (f"## {esc(BOT_NAME)} help\n\nPick a section with the buttons below.",
+                f"<b>{escape(BOT_NAME)} help</b>\n\nPick a section with the buttons below.")
     title, items = HELP_SECTIONS[key]
-    md = f"## {esc(title)}\n\n" + "\n".join(f"> ⤷ /{c} - {esc(d)}" for c, d in items)
-    html = f"<b>{escape(title)}</b>\n<blockquote>" + "\n".join(f"⤷ /{c} - {escape(d)}" for c, d in items) + "</blockquote>"
+    md = f"## {esc(title)}\n\n" + "\n\n".join(f"**⤷ /{c}** - {esc(d)}" for c, d in items)
+    html = f"<b>{escape(title)}</b>\n\n" + "\n\n".join(f"<b>⤷ /{c}</b> - {escape(d)}" for c, d in items)
     return md, html
 
 
 def help_kb(key: str, uid: int, styled: bool = True) -> InlineKeyboardMarkup:
     extra = {"style": "primary"} if styled else {}
+    danger = {"style": "danger"} if styled else {}
+    close = InlineKeyboardButton(text="Close", callback_data=f"hlp:close:{uid}", **danger)
     if key in HELP_SECTIONS:
         return InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="Back", callback_data=f"hlp:main:{uid}", **extra)]])
+            InlineKeyboardButton(text="Back", callback_data=f"hlp:main:{uid}", **danger), close]])
     rows = [[InlineKeyboardButton(text=HELP_SECTIONS[k][0], callback_data=f"hlp:{k}:{uid}", **extra)
              for k in row] for row in HELP_ORDER]
+    rows.append([close])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -483,10 +486,16 @@ async def help_cb(call: CallbackQuery):
         uid = int(uid)
     except ValueError:
         return await call.answer()
-    if (key != "main" and key not in HELP_SECTIONS) or not call.message:
+    if (key not in ("main", "close") and key not in HELP_SECTIONS) or not call.message:
         return await call.answer()
     if call.from_user.id != uid:
         return await call.answer("Only the person who used /help can use these buttons.", show_alert=True)
+    if key == "close":
+        try:
+            await call.message.delete()
+        except TelegramAPIError:
+            pass
+        return await call.answer()
 
     md, html = help_view(key)
     chat_id, msg_id = call.message.chat.id, call.message.message_id
