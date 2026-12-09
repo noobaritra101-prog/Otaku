@@ -223,6 +223,24 @@ async def upsert_chat(chat_id: int, title: str | None) -> None:
     await _db.commit()
 
 
+async def all_user_ids() -> list[int]:
+    """Every user who ever started the bot (broadcast recipients)."""
+    async with _db.execute("SELECT user_id FROM users ORDER BY user_id") as cur:
+        return [r[0] for r in await cur.fetchall()]
+
+
+async def all_group_ids() -> list[int]:
+    """Every group the bot knows (broadcast recipients). Group ids are negative."""
+    async with _db.execute("SELECT chat_id FROM chats WHERE chat_id < 0 ORDER BY chat_id") as cur:
+        return [r[0] for r in await cur.fetchall()]
+
+
+async def drop_enabled_group_ids() -> list[int]:
+    """Groups where the drop switch is on (group ids are negative)."""
+    async with _db.execute("SELECT chat_id FROM chats WHERE drop_enabled=1 AND chat_id < 0") as cur:
+        return [r[0] for r in await cur.fetchall()]
+
+
 async def stats() -> tuple[int, int, int]:
     async with _db.execute(
         "SELECT (SELECT COUNT(*) FROM users), (SELECT COUNT(*) FROM chats), (SELECT COUNT(*) FROM characters)"
@@ -260,6 +278,10 @@ async def full_stats() -> dict:
         "chars": await one("SELECT COUNT(*) FROM characters"),
         "chars_today": await one("SELECT COUNT(*) FROM characters WHERE added_at >= ?", t0),
         "chars_7d": await one("SELECT COUNT(*) FROM characters WHERE added_at >= ?", w0),
+        "waifus": await one("SELECT COUNT(*) FROM characters WHERE gender='waifu'"),
+        "husbandos": await one("SELECT COUNT(*) FROM characters WHERE gender='husbando'"),
+        "chats_drop_off": await one("SELECT COUNT(*) FROM chats WHERE drop_enabled=0"),
+        "users_active_daily_7d": await one("SELECT COUNT(*) FROM users WHERE last_daily >= ?", w0),
         "series": await one("SELECT COUNT(DISTINCT LOWER(anime)) FROM characters"),
         "copies": await one("SELECT SUM(qty) FROM collection"),
         "owned_unique": await one("SELECT COUNT(DISTINCT char_id) FROM collection"),

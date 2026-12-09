@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import time
 from datetime import datetime, timezone
@@ -23,6 +24,7 @@ import drop
 import harem
 import logs
 import minigame
+import onlyowner
 import richmsg
 import search
 import webapi
@@ -419,7 +421,6 @@ HELP_USER = (
     ("whoami", "Guess the character (groups)"),
     ("bind", "Claim a dropped character (groups)"),
     ("setdrop", "Set drop frequency (group admins)"),
-    ("stats", "Bot stats"),
 )
 HELP_ADMIN = (
     ("upload", "Upload a character"),
@@ -433,6 +434,11 @@ HELP_ADMIN = (
     ("addadmin", "Add a bot admin"),
     ("rmadmin", "Remove a bot admin"),
     ("mergeseries", "Merge two series"),
+    ("stats", "Bot stats (full in DM)"),
+)
+HELP_OWNER = (
+    ("otbroad", "Broadcast: users, gcs, all, fusers, fgcs, fall"),
+    ("stats", "Full bot stats (anywhere)"),
 )
 
 
@@ -454,6 +460,8 @@ async def help_cmd(m: Message):
     parts = [section("Commands", HELP_USER)]
     if is_admin:
         parts.append(section("Admin commands", HELP_ADMIN))
+    if uid == OWNER_ID:
+        parts.append(section("Owner commands", HELP_OWNER))
     await reply_rich(m, f"## {esc(BOT_NAME)} help\n\n" + "\n\n".join(p[0] for p in parts),
                      f"<b>{escape(BOT_NAME)} help</b>\n\n" + "\n".join(p[1] for p in parts))
 
@@ -480,17 +488,56 @@ async def simple_stats(m: Message):
 
 @router.message(Command("stats"))
 async def stats_cmd(m: Message):
-    """Owner: full stats everywhere. Co-owners: full stats in DM only. Everyone else (and co-owners in groups):
-    total characters and ping."""
+    """Staff only. Owner: full stats everywhere. Co-owners and bot admins: full stats in DM, total characters
+    and ping in groups. Normal users are ignored (no reply)."""
     uid = m.from_user.id if m.from_user else 0
-    full = uid == OWNER_ID or (uid in CO_OWNERS and m.chat.type == ChatType.PRIVATE)
+    if not uid:
+        return
+    if uid != OWNER_ID and uid not in CO_OWNERS:
+        try:
+            if not await waifu.allowed(uid):          # normal users: ignored, no reply
+                return
+        except Exception:
+            log.exception("/stats admin check failed")
+            return
+    full = uid == OWNER_ID or m.chat.type == ChatType.PRIVATE
     if not full:
         return await simple_stats(m)
     await owner_stats(m)
 
 
+_elig_cache: dict[int, tuple[float, int | None]] = {}      # chat id -> (time, member count)
+ELIG_TTL = 600.0
+
+
+async def eligible_groups(bot) -> tuple[int, int, int]:
+    """Groups with drops switched on, split by the member rule: (eligible, too small, unknown).
+    Eligible = drops on and at least drop.MIN_GROUP_MEMBERS members. Counts are cached for 10 minutes."""
+    ids = await db.drop_enabled_group_ids()
+    sem = asyncio.Semaphore(10)
+    now = time.monotonic()
+
+    async def count(cid: int) -> int | None:
+        hit = _elig_cache.get(cid)
+        if hit and now - hit[0] < ELIG_TTL:
+            return hit[1]
+        async with sem:
+            try:
+                n = await bot.get_chat_member_count(cid)
+            except TelegramAPIError:
+                n = None                      # bot removed from the group, or Telegram will not say
+        _elig_cache[cid] = (now, n)
+        return n
+
+    counts = await asyncio.gather(*(count(c) for c in ids))
+    ok = sum(1 for n in counts if n is not None and n >= drop.MIN_GROUP_MEMBERS)
+    small = sum(1 for n in counts if n is not None and n < drop.MIN_GROUP_MEMBERS)
+    return ok, small, len(counts) - ok - small
+
+
 async def owner_stats(m: Message):
     s = await db.full_stats()
+    elig, small, unknown = await eligible_groups(m.bot)
     avg = s["copies"] / s["collectors"] if s["collectors"] else 0
     rar = [(name, s["by_rarity"].get(name, 0)) for name, *_ in RARITIES]
     rar += [(k, v) for k, v in s["by_rarity"].items() if k not in {n for n, _ in rar}]
@@ -506,6 +553,7 @@ async def owner_stats(m: Message):
             ("New last 30 days", s["users_30d"]),
             ("With characters", s["collectors"]),
             ("Daily claims, last 24h", s["daily_24h"]),
+            ("Daily claims, last 7 days", s["users_active_daily_7d"]),
         ]),
         ("Groups", [
             ("Total", s["chats"]),
@@ -513,10 +561,16 @@ async def owner_stats(m: Message):
             ("Growth today", _growth(s["chats_today"], s["chats_yesterday"])),
             ("Added last 7 days", s["chats_7d"]),
             ("Drops enabled", s["chats_drop_on"]),
+            (f"Eligible for drops ({drop.MIN_GROUP_MEMBERS}+ members)", elig),
+            ("Enabled but too small", small),
+            ("Enabled, count unavailable", unknown),
+            ("Drops disabled", s["chats_drop_off"]),
             ("Drops waiting now", s["drops_live"]),
         ]),
         ("Characters", [
             ("Total", s["chars"]),
+            ("Waifus", s["waifus"]),
+            ("Husbandos", s["husbandos"]),
             ("Series", s["series"]),
             ("Added today", s["chars_today"]),
             ("Added last 7 days", s["chars_7d"]),
@@ -529,6 +583,19 @@ async def owner_stats(m: Message):
             ("Bot admins", s["admins"]),
         ]),
     ]
+    try:
+        lb = json.loads(await db.get_setting("last_broadcast") or "{}")
+    except Exception:
+        lb = {}
+    if lb:
+        when = datetime.fromtimestamp(lb["at"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        rows.append(("Last broadcast", [
+            ("When", when),
+            ("Mode", lb.get("mode", "?")),
+            ("Sent", f"{lb.get('ok', 0)}/{lb.get('total', 0)}"),
+            ("Blocked / removed", lb.get("blocked", 0)),
+            ("Failed", lb.get("failed", 0)),
+        ]))
     md = "## Bot stats\n\n"
     html = "<b>Bot stats</b>\n(today is the UTC day)\n"
     for title, items in rows:
@@ -640,6 +707,7 @@ async def main():
     dp.message.outer_middleware(drop.DropCounter())
     dp.include_router(backup.router)   # first: /import and /backup must never be swallowed by another handler
     dp.include_router(logs.router)
+    dp.include_router(onlyowner.router)
     dp.include_router(router)
     dp.include_router(minigame.router)
     dp.include_router(shop.router)
