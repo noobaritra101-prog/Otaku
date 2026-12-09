@@ -604,7 +604,8 @@ def sub_caption(sub: dict, status: str = "") -> str:
         f"<b>~ Artist 🎨 :</b> {mention(sub['uid'], sub['uname'])}"
     )
     if sub.get("similar"):
-        text += f"\n\n<i>Similar series exists: {escape(', '.join(sub['similar']))}</i>"
+        text += (f"\n\n<i>Similar series exists: {escape(', '.join(sub['similar']))}\n"
+                 "If it is the same one, use an Accept as button to save it with that spelling.</i>")
     if status:
         text += f"\n\n{status}"
     return text
@@ -612,6 +613,8 @@ def sub_caption(sub: dict, status: str = "") -> str:
 
 def sub_kb(tok: str, sub: dict, styled: bool = True) -> InlineKeyboardMarkup:
     rows = [[_b("Accept", f"sb:{tok}:a", "success", styled), _b("Reject", f"sb:{tok}:r", "danger", styled)]]
+    for i, name in enumerate((sub.get("similar") or [])[:3]):
+        rows.append([_b(f"Accept as: {name[:40]}", f"sb:{tok}:u{i}", "primary", styled)])
     if not sub.get("nocontact"):      # Telegram refuses tg://user buttons for members with strict privacy
         link = f"https://t.me/{sub['uusername']}" if sub.get("uusername") else f"tg://user?id={sub['uid']}"
         rows.append([InlineKeyboardButton(text="Contact Artist", url=link)])
@@ -694,6 +697,12 @@ async def submission_cb(call: CallbackQuery):
     if not await allowed(call.from_user.id):
         return await call.answer("Admins only.", show_alert=True)
     tok, act = p[1], p[2]
+    if act[:1] == "u" and act[1:].isdigit():          # Accept as: <existing similar series>
+        cur = SUBS.get(tok)
+        i = int(act[1:])
+        if cur and i < len(cur.get("similar") or []):
+            cur["series"], act = cur["similar"][i], "a"
+            cur["similar"] = []
     sub = SUBS.pop(tok, None)                        # also stops double taps
     if not sub:
         return await call.answer("Already handled or expired.", show_alert=True)
@@ -808,8 +817,8 @@ async def dupes_cmd(m: Message):
     lines = []
     for g in groups[:15]:
         lines.append(" = ".join(f"{escape(s)} ({n})" for s, n in g[:4]))
-    await m.reply("<b>Series that look the same</b>\n<blockquote expandable>" + "\n".join(lines) +
-                  "</blockquote>\nFix one with /mergeseries Wrong name | Right name")
+    await m.reply("<b>Series that look the same</b>\n\n" + "\n".join(lines) +
+                  "\n\nFix one with /mergeseries Wrong name | Right name")
 
 
 @router.message(Command("mergeseries"), F.from_user.id.in_(TOP))

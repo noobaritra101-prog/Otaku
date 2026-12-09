@@ -280,11 +280,11 @@ async def otbroad_cmd(m: Message, command: CommandObject):
 
 # ───────────── /cupload: manage community uploads (owner + co-owners) ─────────────
 CUPLOAD_HELP = (
-    "<b>Community uploads</b>\n"
-    "<blockquote>/cupload on | off\n"
+    "<b>Community uploads</b>\n\n"
+    "/cupload on | off\n"
     "/cupload ban | unban (reply, user id or @username)\n"
     "/cupload list\n"
-    "/cupload request</blockquote>\n"
+    "/cupload request\n\n"
     "<code>on</code> / <code>off</code> turn member uploads on or off\n"
     "<code>ban</code> / <code>unban</code> block or allow a member\n"
     "<code>list</code> banned members\n"
