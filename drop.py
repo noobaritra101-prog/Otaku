@@ -3,6 +3,10 @@
 Drops
 - DropCounter (outer middleware): counts group messages, triggers a drop every N messages.
 - Drop message: spoiler card with a random in-character quote (DROP_QUOTES) and the bind command, plain HTML.
+- Drop gate: a group needs MIN_GROUP_MEMBERS (50) members. Below that the bot sends "Members : 40/50" instead
+  of dropping (sent once per group).
+- Bind gate: the user must be a member of @otaku_main (the bot must be an admin there). Otherwise a prompt with
+  the Otaku Main link button (no colour) and a Check Again button is shown.
 - /bind <name>: first correct name wins the card. The result is a rich message (HTML fallback) with a
   View Collection button.
 - /setdrop: group admins change the interval with a rich panel: [minus] [number] [plus] (range and step in config).
@@ -71,6 +75,9 @@ class ChatState:
     last_char: int | None = None
     seen: dict[int, float] = field(default_factory=dict)     # user id -> last counted time
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    members: int | None = None                                # cached group member count
+    members_at: float = 0.0                                   # when it was cached (monotonic)
+    warned: bool = False                                      # "not enough members" message already sent
 
 
 _states: dict[int, ChatState] = {}
@@ -158,6 +165,99 @@ def slipped_caption(c) -> str:
     return f"<b>{name} slipped away</b>\n<blockquote>Nobody named them in time.</blockquote>"
 
 
+# ───────────── gates: group size (drops) and Otaku Main membership (bind) ─────────────
+MIN_GROUP_MEMBERS = 50                 # a group needs at least this many members to get drops
+MEMBER_TTL = 120.0                     # seconds a member count stays cached
+
+JOIN_CHAT = "@otaku_main"              # the bot must be an admin there to read its member list
+JOIN_URL = "https://t.me/otaku_main"
+JOIN_LABEL = "˹Oᴛᴀᴋυ Mᴀɪɴ 👒˼"
+JOINED_TTL = 600.0                     # a confirmed member is not re-checked for this many seconds
+JOIN_GAP = 8.0                         # anti spam: one join prompt per user per chat
+
+_joined: dict[int, float] = {}                         # user id -> time of last confirmed membership
+_join_seen: dict[tuple[int, int], float] = {}          # (chat, user) -> last join prompt
+
+
+async def member_count(bot, chat_id: int, st: ChatState) -> int | None:
+    """Group member count (cached a short while). None when Telegram will not tell us."""
+    now = time.monotonic()
+    if st.members is not None and now - st.members_at < MEMBER_TTL:
+        return st.members
+    try:
+        st.members = await bot.get_chat_member_count(chat_id)
+        st.members_at = now
+    except TelegramAPIError as e:
+        log.warning("member count failed in %s: %s", chat_id, e)
+        return None
+    return st.members
+
+
+async def warn_small_group(bot, chat_id: int, thread: int | None, st: ChatState, n: int) -> None:
+    """Tell the group why nothing dropped, e.g. 'Members : 40/50'. Sent only once per group."""
+    if st.warned:
+        return
+    st.warned = True
+    text = (
+        "<b>Drops are locked</b>\n"
+        f"<blockquote>Members : {n}/{MIN_GROUP_MEMBERS}\n"
+        f"This group needs at least {MIN_GROUP_MEMBERS} members to enable drops. "
+        f"{MIN_GROUP_MEMBERS - n} more to go!</blockquote>"
+    )
+    try:
+        await bot.send_message(chat_id, text, message_thread_id=thread)
+    except TelegramAPIError as e:
+        log.debug("small group notice failed in %s: %s", chat_id, e)
+
+
+async def is_joined(bot, user_id: int, force: bool = False) -> bool | None:
+    """True/False: is the user a member of Otaku Main. None when the check itself fails (the caller lets
+    the bind through, so a broken check never blocks everybody; the warning in the log says why)."""
+    now = time.monotonic()
+    if not force and now - _joined.get(user_id, -1e9) < JOINED_TTL:
+        return True
+    try:
+        mem = await bot.get_chat_member(JOIN_CHAT, user_id)
+    except TelegramAPIError as e:
+        log.warning("Otaku Main membership check failed (is the bot an admin there?): %s", e)
+        return None
+    ok = mem.status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR) or (
+        mem.status == ChatMemberStatus.RESTRICTED and bool(getattr(mem, "is_member", False)))
+    if ok:
+        if len(_joined) > 5000:
+            _joined.clear()
+        _joined[user_id] = now
+    else:
+        _joined.pop(user_id, None)
+    return ok
+
+
+def join_kb(user_id: int, styled: bool = True) -> InlineKeyboardMarkup:
+    """Row 1: the Otaku Main link (no colour). Row 2: Check Again (re-runs the membership check)."""
+    extra = {"style": "primary"} if styled else {}
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=JOIN_LABEL, url=JOIN_URL)],
+        [InlineKeyboardButton(text="Check Again", callback_data=f"bj:{user_id}", **extra)],
+    ])
+
+
+async def ask_to_join(m: Message) -> None:
+    now = time.monotonic()
+    key = (m.chat.id, m.from_user.id)
+    if now - _join_seen.get(key, -1e9) < JOIN_GAP:
+        return
+    _join_seen[key] = now
+    if len(_join_seen) > 1000:
+        _join_seen.clear()
+    text = ("<b>Join Otaku Main first</b>\n"
+            "<blockquote>You must be a member of Otaku Main to bind characters. "
+            "Join, then press Check Again.</blockquote>")
+    try:
+        await with_styles(lambda s: m.reply(text, reply_markup=join_kb(m.from_user.id, s)))
+    except Exception as e:
+        log.warning("join prompt failed: %s", e)
+
+
 # ───────────── picking and sending a drop ─────────────
 def rarity_order() -> list[str]:
     """All main rarities in a weighted random order (heavier weight tends to come first)."""
@@ -184,6 +284,11 @@ async def send_drop(bot, chat_id: int, thread: int | None, st: ChatState) -> boo
     async with st.lock:
         st.count = st.saved = 0
         await db.set_chat_count(chat_id, 0)
+        n = await member_count(bot, chat_id, st)
+        if n is not None and n < MIN_GROUP_MEMBERS:          # too small: say why instead of dropping
+            await warn_small_group(bot, chat_id, thread, st, n)
+            return False
+        st.warned = False                                    # big enough: allow the notice again if it ever shrinks
         c = await pick_drop(st.last_char)
         if not c:
             log.warning("drop skipped in %s: no characters available", chat_id)
@@ -385,6 +490,9 @@ async def bind_cmd(m: Message, command: CommandObject):
     c = await db.get_character(d["char_id"])
     if not c:
         return
+    if await is_joined(m.bot, m.from_user.id) is False:      # must be in Otaku Main to bind
+        await ask_to_join(m)
+        return
     if not name_matches(guess, c["name"]):
         await wrong_guess(m, d)
         return
@@ -402,6 +510,24 @@ async def bind_cmd(m: Message, command: CommandObject):
         f"User : {logs.user_link(u.id, u.first_name, u.username)}",
         f"Character : {escape(card_line(c))}", f"Character ID : {c['char_id']}",
         f"Time taken : {fmt_speed(secs)}", f"Copies owned : {qty}"))
+
+
+@router.callback_query(F.data.startswith("bj:"))
+async def join_cb(call: CallbackQuery):
+    """Check Again: re-check Otaku Main membership (only for the user the prompt was shown to)."""
+    owner = call.data[3:]
+    if owner.isdigit() and int(owner) != call.from_user.id:
+        return await call.answer("This button is not for you.", show_alert=True)
+    if await is_joined(call.bot, call.from_user.id, force=True) is False:
+        return await call.answer("You have not joined Otaku Main yet. Join, then press Check Again.", show_alert=True)
+    if call.message:
+        try:
+            await call.message.edit_text(
+                "<b>Verified!</b>\n<blockquote>Thanks for joining. Send /bind with the name again.</blockquote>",
+                reply_markup=None)
+        except TelegramAPIError:
+            pass
+    await call.answer("Verified!")
 
 
 # ───────────── /setdrop ─────────────
