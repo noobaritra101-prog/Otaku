@@ -1,6 +1,6 @@
 """Otaku Nexus - owner only commands.
 
-Commands here: /otbroad (owner) and /stats (owner, co-owners, bot admins).
+Commands here: /otbroad (owner), /cupload (owner, co-owners, bot admins) and /stats (owner, co-owners, bot admins).
 
 /otbroad <mode> [text]   (or reply to a message with /otbroad <mode>)
 
@@ -30,9 +30,10 @@ from aiogram.exceptions import (
 )
 from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandObject
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 
 import dbase as db
+import waifu
 from configaration import (
     OWNER_ID, CO_OWNERS, RARITIES, RICH_MESSAGES, CURRENCY_NAME,
 )
@@ -275,6 +276,108 @@ async def otbroad_cmd(m: Message, command: CommandObject):
     _running = True
     status = await m.reply(f"<b>Broadcasting...</b>\n0/{len(targets)} done")
     asyncio.create_task(_run(m.bot, status, mode, targets, src, None if src is not None else text))
+
+
+# ───────────── /cupload: manage community uploads (owner + co-owners) ─────────────
+CUPLOAD_HELP = (
+    "<b>Community uploads</b>\n"
+    "<blockquote>/cupload on | off\n"
+    "/cupload ban | unban (reply, user id or @username)\n"
+    "/cupload list\n"
+    "/cupload request</blockquote>\n"
+    "<code>on</code> / <code>off</code> turn member uploads on or off\n"
+    "<code>ban</code> / <code>unban</code> block or allow a member\n"
+    "<code>list</code> banned members\n"
+    "<code>request</code> all uploads waiting for approval"
+)
+
+
+def _mention(uid, name: str) -> str:
+    return f'<a href="tg://user?id={uid}">{escape(name or str(uid))}</a>'
+
+
+async def _resolve_target(m: Message, arg: str) -> tuple[int, str] | None:
+    """(user_id, name) from a reply, a numeric id or an @username."""
+    if m.reply_to_message and m.reply_to_message.from_user and not m.reply_to_message.from_user.is_bot:
+        u = m.reply_to_message.from_user
+        return u.id, u.first_name or str(u.id)
+    arg = arg.strip()
+    if arg.isdigit():
+        uid = int(arg)
+        return uid, (await db.get_user_name(uid)) or str(uid)
+    if arg:
+        uname = arg.lstrip("@").lower()
+        async with db._db.execute(
+                "SELECT user_id, first_name FROM users WHERE lower(username)=?", (uname,)) as cur:
+            r = await cur.fetchone()
+        if r:
+            return r[0], r[1] or str(r[0])
+        try:
+            chat = await m.bot.get_chat(f"@{uname}")
+            if chat.type == ChatType.PRIVATE:
+                return chat.id, chat.first_name or str(chat.id)
+        except Exception:
+            pass
+    return None
+
+
+@router.message(Command("cupload"))
+async def cupload_cmd(m: Message, command: CommandObject):
+    if not m.from_user or not await waifu.allowed(m.from_user.id):
+        return                                            # owner, co-owners and bot admins only: silent for everyone else
+    parts = (command.args or "").split(None, 1)
+    act = parts[0].lower() if parts else ""
+    arg = parts[1] if len(parts) > 1 else ""
+    st = waifu.CSTATE
+
+    if act in ("on", "off"):
+        st["on"] = act == "on"
+        waifu.cstate_save()
+        return await m.reply(f"<b>Community uploads are now {'ON' if st['on'] else 'OFF'}</b>")
+
+    if act in ("ban", "unban"):
+        target = await _resolve_target(m, arg)
+        if not target:
+            return await m.reply("<b>User not found</b>\nReply to the member, or send their user id or @username.")
+        uid, name = target
+        if await waifu.allowed(uid):
+            return await m.reply("You can't ban an owner, co-owner or admin.")
+        if act == "ban":
+            st["banned"][str(uid)] = name
+            waifu.cstate_save()
+            return await m.reply(f"<b>Banned</b>\n{_mention(uid, name)} can't send community uploads.")
+        if st["banned"].pop(str(uid), None) is None:
+            return await m.reply(f"{_mention(uid, name)} is not banned.")
+        waifu.cstate_save()
+        return await m.reply(f"<b>Unbanned</b>\n{_mention(uid, name)} can send community uploads again.")
+
+    if act == "list":
+        if not st["banned"]:
+            return await m.reply("<b>Banned members</b>\nNobody is banned.")
+        lines = [f"{i}) {_mention(uid, name)} · <code>{uid}</code>"
+                 for i, (uid, name) in enumerate(st["banned"].items(), 1)]
+        return await m.reply("<b>Banned members</b>\n\n" + "\n".join(lines))
+
+    if act == "request":
+        if not waifu.SUBS:
+            return await m.reply("<b>Upload requests</b>\nNothing is waiting for approval.")
+        lines = []
+        for i, sub in enumerate(waifu.SUBS.values(), 1):
+            link = f'<a href="{waifu.post_link(sub["msg_id"])}">{escape(sub["name"])}</a>'
+            lines.append(f"{i}) {link} ({escape(sub['series'])}) - command by {_mention(sub['uid'], sub['uname'])}")
+        chunks, cur, size = [], [], 0
+        for ln in lines:
+            if size + len(ln) > 3500:
+                chunks.append(cur); cur, size = [], 0
+            cur.append(ln); size += len(ln) + 1
+        chunks.append(cur)
+        no_prev = LinkPreviewOptions(is_disabled=True)
+        for i, ch in enumerate(chunks):
+            head = "<b>Upload requests</b>\n\n" if i == 0 else ""
+            await m.reply(head + "\n".join(ch), link_preview_options=no_prev)
+        return
+
+    await m.reply(CUPLOAD_HELP + f"\n\nNow: community uploads {'ON' if st['on'] else 'OFF'}, {len(st['banned'])} banned.")
 
 
 # ───────────── /stats (staff) ─────────────

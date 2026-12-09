@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 import uuid
 from types import SimpleNamespace
 import re
@@ -14,7 +15,7 @@ import unicodedata
 from collections import Counter
 from html import escape
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
@@ -529,6 +530,8 @@ async def upload_cb(call: CallbackQuery):
 # pending requests survive a restart.
 SUBS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pending_uploads.json")
 MAX_PENDING_PER_USER = 5
+CSTATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cupload_state.json")
+SUB_EXPIRE_SECS = 24 * 3600          # no answer in 24 hours = rejected automatically
 
 
 def _subs_load() -> dict[str, dict]:
@@ -540,6 +543,33 @@ def _subs_load() -> dict[str, dict]:
 
 
 SUBS: dict[str, dict] = _subs_load()
+for _e in SUBS.values():
+    _e.setdefault("ts", time.time())     # requests saved before the 24h rule start their clock now
+
+
+def _cstate_load() -> dict:
+    try:
+        with open(CSTATE_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return {"on": bool(d.get("on", True)), "banned": {str(k): v for k, v in d.get("banned", {}).items()}}
+    except Exception:
+        return {"on": True, "banned": {}}
+
+
+CSTATE: dict = _cstate_load()      # {"on": community uploads enabled, "banned": {user_id: name}}
+
+
+def cstate_save() -> None:
+    try:
+        with open(CSTATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(CSTATE, f)
+    except Exception as e:
+        log.warning("could not save %s: %s", CSTATE_FILE, e)
+
+
+def post_link(msg_id: int) -> str:
+    """Link to a message in the upload group (supergroup id -100XXXXXXXXXX)."""
+    return f"https://t.me/c/{str(UPLOAD_CHAT_ID).removeprefix('-100')}/{msg_id}"
 
 
 def _subs_save() -> None:
@@ -581,15 +611,19 @@ def sub_caption(sub: dict, status: str = "") -> str:
 
 
 def sub_kb(tok: str, sub: dict, styled: bool = True) -> InlineKeyboardMarkup:
-    link = f"https://t.me/{sub['uusername']}" if sub.get("uusername") else f"tg://user?id={sub['uid']}"
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [_b("Accept", f"sb:{tok}:a", "success", styled), _b("Reject", f"sb:{tok}:r", "danger", styled)],
-        [InlineKeyboardButton(text="Contact Artist", url=link)],
-    ])
+    rows = [[_b("Accept", f"sb:{tok}:a", "success", styled), _b("Reject", f"sb:{tok}:r", "danger", styled)]]
+    if not sub.get("nocontact"):      # Telegram refuses tg://user buttons for members with strict privacy
+        link = f"https://t.me/{sub['uusername']}" if sub.get("uusername") else f"tg://user?id={sub['uid']}"
+        rows.append([InlineKeyboardButton(text="Contact Artist", url=link)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def submit_upload(m: Message, command: CommandObject):
     u = m.from_user
+    if str(u.id) in CSTATE["banned"]:
+        return await notice(m, "Not allowed", "You are banned from community uploads.")
+    if not CSTATE["on"]:
+        return await notice(m, "Uploads are off", "Community uploads are turned off right now.")
     found = media_of(m.reply_to_message) or media_of(m)
     if not found:
         return await notice(m, "Usage", USAGE.split("Optional 5th")[0].rstrip())
@@ -620,16 +654,23 @@ async def submit_upload(m: Message, command: CommandObject):
     tok = uuid.uuid4().hex[:8]
     entry = {"uid": u.id, "uname": u.first_name or "Unknown", "uusername": u.username or "",
              "series": series, "name": name, "rarity": rarity, "sub": sub,
-             "kind": kind, "file_id": file_id, "similar": similar}
-    try:
-        post = await with_styles(lambda s: send_media(
-            (m.bot, UPLOAD_CHAT_ID), kind, file_id, sub_caption(entry), reply_markup=sub_kb(tok, entry, s)))
-    except Exception as e:
-        log.warning("could not post upload request to %s: %s", UPLOAD_CHAT_ID, e)
+             "kind": kind, "file_id": file_id, "similar": similar, "ts": time.time()}
+    post = None
+    for attempt in (0, 1):             # attempt 1 = without the Contact Artist button
+        entry["nocontact"] = bool(attempt)
+        try:
+            post = await with_styles(lambda s: send_media(
+                (m.bot, UPLOAD_CHAT_ID), kind, file_id, sub_caption(entry), reply_markup=sub_kb(tok, entry, s)))
+            break
+        except Exception as e:
+            log.warning("could not post upload request to %s (attempt %s, user %s): %s",
+                        UPLOAD_CHAT_ID, attempt + 1, u.id, e)
+    if post is None:
         return await notice(m, "Failed", "Could not send your upload for approval. Try again later.")
     entry["msg_id"] = post.message_id
     SUBS[tok] = entry
     _subs_save()
+    ensure_sweeper(m.bot)
     try:
         await m.bot.pin_chat_message(UPLOAD_CHAT_ID, post.message_id, disable_notification=False)
     except Exception as e:
@@ -709,6 +750,51 @@ async def submission_cb(call: CallbackQuery):
     await _unpin(bot, msg.message_id)
     await tell_artist(f"<b>Upload accepted</b>\n{escape(sub['name'])} is now ID {cid}."
                       + (f"\nYou got {UPLOAD_REWARD_NEX} Nex." if paid else ""))
+
+
+_sweeper: asyncio.Task | None = None
+
+
+async def expire_old(bot) -> None:
+    """Reject (and unpin) every request that has waited longer than SUB_EXPIRE_SECS."""
+    now = time.time()
+    for tok in [t for t, e in SUBS.items() if now - e.get("ts", now) >= SUB_EXPIRE_SECS]:
+        sub = SUBS.pop(tok, None)
+        if not sub:
+            continue
+        _subs_save()
+        try:
+            await bot.edit_message_caption(
+                chat_id=UPLOAD_CHAT_ID, message_id=sub["msg_id"], reply_markup=None,
+                caption=sub_caption(sub, "⏰ <b>Rejected automatically</b>\nNo answer within 24 hours."))
+        except Exception as e:
+            log.warning("expiry caption edit failed: %s", e)
+        await _unpin(bot, sub["msg_id"])
+        try:
+            await bot.send_message(sub["uid"], f"<b>Upload rejected</b>\n{escape(sub['name'])} "
+                                   f"({escape(sub['series'])}) got no answer within 24 hours. You can send it again.")
+        except Exception:
+            pass
+
+
+async def _sweep_loop(bot) -> None:
+    while True:
+        try:
+            await expire_old(bot)
+        except Exception:
+            log.exception("upload expiry sweep failed")
+        await asyncio.sleep(60)
+
+
+def ensure_sweeper(bot) -> None:
+    global _sweeper
+    if _sweeper is None or _sweeper.done():
+        _sweeper = asyncio.create_task(_sweep_loop(bot))
+
+
+@router.startup()
+async def _start_sweeper(bot: Bot):
+    ensure_sweeper(bot)
 
 
 # ───────────── duplicate series tools ─────────────
