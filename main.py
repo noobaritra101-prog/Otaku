@@ -398,213 +398,120 @@ async def daily_cmd(m: Message):
     await reply_rich(m, md, html)
 
 
-# ───────────── /help ─────────────
-HELP_USER = (
-    ("daily", "Claim your daily Nex"),
-    ("mynex", "Check your Nex balance"),
-    ("ngive", "Send Nex to a player (reply)"),
-    ("harem", "View your collection"),
-    ("fav", "Set a favorite character"),
-    ("gift", "Gift a character (reply)"),
-    ("exo", "Exchange characters (reply)"),
-    ("sort", "Change collection sorting"),
-    ("search", "Find a character by name, series or ID"),
-    ("waifuverse", "Browse all series"),
-    ("rarity", "See the rarity list"),
-    ("shop", "Daily character shop"),
-    ("oweb", "Open the mini app"),
-    ("topplayers", "Top collectors"),
-    ("topwho", "Top Who Am I players"),
-    ("topscramble", "Top Scramble players"),
-    ("mines", "Play Mines"),
-    ("slot", "Play the slot machine"),
-    ("whoami", "Guess the character (groups)"),
-    ("bind", "Claim a dropped character (groups)"),
-    ("setdrop", "Set drop frequency (group admins)"),
-)
-HELP_ADMIN = (
-    ("upload", "Upload a character"),
-    ("edit", "Edit or delete a character"),
-    ("uploaded", "List uploaded characters"),
-    ("gaps", "Show missing character IDs"),
-    ("dupes", "Find similar series"),
-    ("dupids", "Find shared character IDs"),
-    ("dupchars", "Find duplicate characters"),
-    ("cancel", "Cancel a pending edit"),
-    ("addadmin", "Add a bot admin"),
-    ("rmadmin", "Remove a bot admin"),
-    ("mergeseries", "Merge two series"),
-    ("stats", "Bot stats (full in DM)"),
-)
-HELP_OWNER = (
-    ("otbroad", "Broadcast: users, gcs, all, fusers, fgcs, fall"),
-    ("stats", "Full bot stats (anywhere)"),
-)
+# ───────────── /help (one button per section) ─────────────
+HELP_SECTIONS = {
+    "collection": ("Collection", (
+        ("harem", "View your collection"),
+        ("fav", "Set a favorite character"),
+        ("gift", "Gift a character (reply)"),
+        ("exo", "Exchange characters (reply)"),
+        ("sort", "Change collection sorting"),
+        ("search", "Find a character by name, series or ID"),
+        ("waifuverse", "Browse all series"),
+        ("rarity", "See the rarity list"),
+    )),
+    "economy": (CURRENCY_NAME, (
+        ("daily", f"Claim your daily {CURRENCY_NAME}"),
+        ("mynex", f"Check your {CURRENCY_NAME} balance"),
+        ("ngive", f"Send {CURRENCY_NAME} to a player (reply)"),
+        ("shop", "Daily character shop"),
+    )),
+    "games": ("Games", (
+        ("mines", "Play Mines"),
+        ("slot", "Play the slot machine"),
+        ("whoami", "Guess the character (groups)"),
+    )),
+    "leaderboard": ("Leaderboard", (
+        ("topplayers", "Top collectors"),
+        ("topwho", "Top Who Am I players"),
+        ("topscramble", "Top Scramble players"),
+    )),
+    "drops": ("Drops", (
+        ("bind", "Bind a spawned character"),
+        ("setdrop", "Set drop frequency (group admins)"),
+    )),
+    "other": ("Other", (
+        ("oweb", "Open the mini app"),
+    )),
+}
+HELP_ORDER = (("collection", "economy"), ("games", "leaderboard"), ("drops", "other"))
+
+
+def help_view(key: str) -> tuple[str, str]:
+    """(rich markdown, html) for the menu (key = 'main') or one section."""
+    if key == "main" or key not in HELP_SECTIONS:
+        return (f"## {esc(BOT_NAME)} help\n\n> Pick a section with the buttons below.",
+                f"<b>{escape(BOT_NAME)} help</b>\n<blockquote>Pick a section with the buttons below.</blockquote>")
+    title, items = HELP_SECTIONS[key]
+    md = f"## {esc(title)}\n\n" + "\n".join(f"> ⤷ /{c} - {esc(d)}" for c, d in items)
+    html = f"<b>{escape(title)}</b>\n<blockquote>" + "\n".join(f"⤷ /{c} - {escape(d)}" for c, d in items) + "</blockquote>"
+    return md, html
+
+
+def help_kb(key: str, uid: int, styled: bool = True) -> InlineKeyboardMarkup:
+    extra = {"style": "primary"} if styled else {}
+    if key in HELP_SECTIONS:
+        return InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Back", callback_data=f"hlp:main:{uid}", **extra)]])
+    rows = [[InlineKeyboardButton(text=HELP_SECTIONS[k][0], callback_data=f"hlp:{k}:{uid}", **extra)
+             for k in row] for row in HELP_ORDER]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 @router.message(Command("help"))
 async def help_cmd(m: Message):
-    """Everyone sees the player commands. Bot admins (owner, co-owners, /addadmin) also see the admin section."""
-    uid = m.from_user.id if m.from_user else None
-    try:
-        is_admin = await waifu.allowed(uid)
-    except Exception:
-        log.exception("/help admin check failed")
-        is_admin = False
-
-    def section(title: str, items) -> tuple[str, str]:
-        md = f"### {esc(title)}\n" + "\n".join(f"> /{c} - {esc(d)}" for c, d in items)
-        html = f"<b>{escape(title)}</b>\n<blockquote>" + "\n".join(f"/{c} - {escape(d)}" for c, d in items) + "</blockquote>"
-        return md, html
-
-    parts = [section("Commands", HELP_USER)]
-    if is_admin:
-        parts.append(section("Admin commands", HELP_ADMIN))
-    if uid == OWNER_ID:
-        parts.append(section("Owner commands", HELP_OWNER))
-    await reply_rich(m, f"## {esc(BOT_NAME)} help\n\n" + "\n\n".join(p[0] for p in parts),
-                     f"<b>{escape(BOT_NAME)} help</b>\n\n" + "\n".join(p[1] for p in parts))
-
-
-# ───────────── owner commands ─────────────
-def _growth(today: int, yesterday: int) -> str:
-    diff = today - yesterday
-    if yesterday:
-        return f"{diff:+d} ({diff / yesterday * 100:+.0f}%) vs yesterday"
-    return f"{diff:+d} vs yesterday"
-
-
-async def simple_stats(m: Message):
-    """What everyone sees: total characters and the bot's ping, plain text (no table)."""
-    t0 = time.perf_counter()
-    sent = await m.reply("Checking...")
-    ping = (time.perf_counter() - t0) * 1000
-    text = f"<b>Bot stats</b>\nTotal characters: <b>{await db.count_characters()}</b>\nPing: <b>{ping:.0f} ms</b>"
-    try:
-        await sent.edit_text(text)
-    except TelegramAPIError:
-        await m.reply(text)
-
-
-@router.message(Command("stats"))
-async def stats_cmd(m: Message):
-    """Staff only. Owner: full stats everywhere. Co-owners and bot admins: full stats in DM, total characters
-    and ping in groups. Normal users are ignored (no reply)."""
+    """Player commands only, one button per section. Admin and owner commands are not listed."""
     uid = m.from_user.id if m.from_user else 0
-    if not uid:
-        return
-    if uid != OWNER_ID and uid not in CO_OWNERS:
-        try:
-            if not await waifu.allowed(uid):          # normal users: ignored, no reply
-                return
-        except Exception:
-            log.exception("/stats admin check failed")
-            return
-    full = uid == OWNER_ID or m.chat.type == ChatType.PRIVATE
-    if not full:
-        return await simple_stats(m)
-    await owner_stats(m)
-
-
-_elig_cache: dict[int, tuple[float, int | None]] = {}      # chat id -> (time, member count)
-ELIG_TTL = 600.0
-
-
-async def eligible_groups(bot) -> tuple[int, int, int]:
-    """Groups with drops switched on, split by the member rule: (eligible, too small, unknown).
-    Eligible = drops on and at least drop.MIN_GROUP_MEMBERS members. Counts are cached for 10 minutes."""
-    ids = await db.drop_enabled_group_ids()
-    sem = asyncio.Semaphore(10)
-    now = time.monotonic()
-
-    async def count(cid: int) -> int | None:
-        hit = _elig_cache.get(cid)
-        if hit and now - hit[0] < ELIG_TTL:
-            return hit[1]
-        async with sem:
+    md, html = help_view("main")
+    for rich in ((True, False) if RICH_MESSAGES else (False,)):
+        for styled in (True, False):
+            kb = help_kb("main", uid, styled)
             try:
-                n = await bot.get_chat_member_count(cid)
-            except TelegramAPIError:
-                n = None                      # bot removed from the group, or Telegram will not say
-        _elig_cache[cid] = (now, n)
-        return n
-
-    counts = await asyncio.gather(*(count(c) for c in ids))
-    ok = sum(1 for n in counts if n is not None and n >= drop.MIN_GROUP_MEMBERS)
-    small = sum(1 for n in counts if n is not None and n < drop.MIN_GROUP_MEMBERS)
-    return ok, small, len(counts) - ok - small
+                if rich:
+                    await send_rich(m, md, message_thread_id=topic_id(m), reply_markup=kb)
+                else:
+                    await m.reply(html, reply_markup=kb)
+                return
+            except Exception as e:
+                log.warning("/help send failed (rich=%s styled=%s): %s", rich, styled, e)
 
 
-async def owner_stats(m: Message):
-    s = await db.full_stats()
-    elig, small, unknown = await eligible_groups(m.bot)
-    avg = s["copies"] / s["collectors"] if s["collectors"] else 0
-    rar = [(name, s["by_rarity"].get(name, 0)) for name, *_ in RARITIES]
-    rar += [(k, v) for k, v in s["by_rarity"].items() if k not in {n for n, _ in rar}]
-    rar = [(n, c) for n, c in rar if c]
-
-    rows = [
-        ("Users", [
-            ("Total", s["users"]),
-            ("New today", s["users_today"]),
-            ("Growth today", _growth(s["users_today"], s["users_yesterday"])),
-            ("New yesterday", s["users_yesterday"]),
-            ("New last 7 days", s["users_7d"]),
-            ("New last 30 days", s["users_30d"]),
-            ("With characters", s["collectors"]),
-            ("Daily claims, last 24h", s["daily_24h"]),
-            ("Daily claims, last 7 days", s["users_active_daily_7d"]),
-        ]),
-        ("Groups", [
-            ("Total", s["chats"]),
-            ("Added today", s["chats_today"]),
-            ("Growth today", _growth(s["chats_today"], s["chats_yesterday"])),
-            ("Added last 7 days", s["chats_7d"]),
-            ("Drops enabled", s["chats_drop_on"]),
-            (f"Eligible for drops ({drop.MIN_GROUP_MEMBERS}+ members)", elig),
-            ("Enabled but too small", small),
-            ("Enabled, count unavailable", unknown),
-            ("Drops disabled", s["chats_drop_off"]),
-            ("Drops waiting now", s["drops_live"]),
-        ]),
-        ("Characters", [
-            ("Total", s["chars"]),
-            ("Waifus", s["waifus"]),
-            ("Husbandos", s["husbandos"]),
-            ("Series", s["series"]),
-            ("Added today", s["chars_today"]),
-            ("Added last 7 days", s["chars_7d"]),
-            ("Unique owned by someone", s["owned_unique"]),
-        ]),
-        ("Economy", [
-            ("Copies owned", s["copies"]),
-            ("Average per collector", f"{avg:.1f}"),
-            (f"{CURRENCY_NAME} in circulation", f"{s['nex_total']:,}"),
-            ("Bot admins", s["admins"]),
-        ]),
-    ]
+@router.callback_query(F.data.startswith("hlp:"))
+async def help_cb(call: CallbackQuery):
     try:
-        lb = json.loads(await db.get_setting("last_broadcast") or "{}")
-    except Exception:
-        lb = {}
-    if lb:
-        when = datetime.fromtimestamp(lb["at"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        rows.append(("Last broadcast", [
-            ("When", when),
-            ("Mode", lb.get("mode", "?")),
-            ("Sent", f"{lb.get('ok', 0)}/{lb.get('total', 0)}"),
-            ("Blocked / removed", lb.get("blocked", 0)),
-            ("Failed", lb.get("failed", 0)),
-        ]))
-    md = "## Bot stats\n\n"
-    html = "<b>Bot stats</b>\n(today is the UTC day)\n"
-    for title, items in rows:
-        md += f"**{title}**\n\n| Stat | Value |\n|---|---:|\n" + "\n".join(f"| {esc(k)} | {esc(str(v))} |" for k, v in items) + "\n\n"
-        html += f"\n<b>{title}</b>\n<blockquote>" + "\n".join(f"{escape(k)}: <b>{escape(str(v))}</b>" for k, v in items) + "</blockquote>"
-    if rar:
-        md += "**Characters by rarity**\n\n| Rarity | Count |\n|---|---:|\n" + "\n".join(f"| {esc(n)} | {c} |" for n, c in rar)
-        html += "\n\n<b>Characters by rarity</b>\n<blockquote>" + "\n".join(f"{escape(n)}: <b>{c}</b>" for n, c in rar) + "</blockquote>"
-    await reply_rich(m, md.strip(), html)
+        _, key, uid = call.data.split(":")
+        uid = int(uid)
+    except ValueError:
+        return await call.answer()
+    if (key != "main" and key not in HELP_SECTIONS) or not call.message:
+        return await call.answer()
+    if call.from_user.id != uid:
+        return await call.answer("Only the person who used /help can use these buttons.", show_alert=True)
+
+    md, html = help_view(key)
+    chat_id, msg_id = call.message.chat.id, call.message.message_id
+    done = False
+    for rich in ((True, False) if RICH_MESSAGES else (False,)):
+        for styled in (True, False):
+            kb = help_kb(key, uid, styled)
+            try:
+                if rich:
+                    await richmsg.edit_rich(call.bot, chat_id, msg_id, md, reply_markup=kb)
+                else:
+                    await call.bot.edit_message_text(html, chat_id=chat_id, message_id=msg_id, reply_markup=kb)
+                done = True
+            except TelegramBadRequest as e:
+                if "not modified" in str(e).lower():
+                    done = True
+                else:
+                    log.warning("/help edit failed (rich=%s styled=%s): %s", rich, styled, e)
+            except Exception as e:
+                log.warning("/help edit failed (rich=%s styled=%s): %s", rich, styled, e)
+            if done:
+                break
+        if done:
+            break
+    await call.answer()
 
 
 # ───────────── /rarity (toggle: rarities <-> sub rarities) ─────────────

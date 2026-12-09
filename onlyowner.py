@@ -1,5 +1,7 @@
 """Otaku Nexus - owner only commands.
 
+Commands here: /otbroad (owner) and /stats (owner, co-owners, bot admins).
+
 /otbroad <mode> [text]   (or reply to a message with /otbroad <mode>)
 
 Modes
@@ -7,25 +9,34 @@ Modes
 - gcs    : copy to all groups         - fgcs   : forward to all groups
 - all    : copy to users + groups     - fall   : forward to users + groups
 
-Copy keeps media, captions, formatting and URL buttons (no "forwarded from" header).
+Copy modes send a native rich message (Rich Markdown) when they can:
+- text after the mode is sent as a rich message (Rich Markdown: headings, quotes, tables, dividers...)
+- a replied plain text / photo / video / animation message is rebuilt as a rich message
+  (its text or caption is read as Rich Markdown, the media is kept, URL buttons are kept)
+Anything else (stickers, documents, polls, or messages with Telegram formatting) is copied as before, and if the
+rich send fails for a chat it falls back to a normal copy / HTML message.
 Forward keeps the original header (buttons can't be forwarded).
-Text after the mode is sent as a new message (copy modes only; HTML formatting allowed).
 """
 import asyncio
 import json
 import logging
 import time
+from datetime import datetime, timezone
 from html import escape
 
 from aiogram import Router
 from aiogram.exceptions import (
-    TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter,
+    TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNotFound, TelegramRetryAfter,
 )
+from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandObject
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 import dbase as db
-from configaration import OWNER_ID
+from configaration import (
+    OWNER_ID, CO_OWNERS, RARITIES, RICH_MESSAGES, CURRENCY_NAME,
+)
+from richmsg import esc, send_rich
 
 router = Router()
 log = logging.getLogger("otaku.owner")
@@ -48,13 +59,63 @@ MODE_HELP = (
     "<code>fusers</code> forward to all users\n"
     "<code>fgcs</code> forward to all groups\n"
     "<code>fall</code> forward to users + groups\n\n"
-    "Copy keeps media, captions, formatting and URL buttons (no forwarded header).\n"
+    "Copy sends a rich message (text after the mode, or a replied text / photo / video / animation) and keeps URL buttons.\n"
     "Forward keeps the original header (buttons can't be forwarded)."
 )
 
-SEND_GAP = 0.05          # seconds between sends (about 20 messages per second, under Telegram's limit)
-PROGRESS_EVERY = 200     # edit the progress message every N recipients
+RATE = 28                # messages per second for the whole broadcast (Telegram's limit is about 30)
+WORKERS = 40             # sends in flight at once, so network delay no longer slows the broadcast
+PROGRESS_EVERY = 3.0     # seconds between progress edits
 _running = False         # only one broadcast at a time
+
+
+class Limiter:
+    """Shared rate limiter: hands out send slots RATE times a second and pauses everybody on a flood-wait."""
+
+    def __init__(self, rate: float):
+        self.interval = 1.0 / rate
+        self.next = 0.0
+        self.pause_until = 0.0
+        self.lock = asyncio.Lock()
+
+    async def wait(self) -> None:
+        async with self.lock:
+            now = time.monotonic()
+            slot = max(now, self.next, self.pause_until)
+            self.next = slot + self.interval
+        if slot > now:
+            await asyncio.sleep(slot - now)
+
+    def pause(self, secs: float) -> None:
+        self.pause_until = max(self.pause_until, time.monotonic() + secs)
+
+
+# entities that are just auto-detected links etc.; any other entity means the message has Telegram formatting
+PLAIN_ENTITIES = {"url", "text_link", "mention", "hashtag", "cashtag", "bot_command", "email", "phone_number"}
+
+
+def rich_source(src: Message | None, text: str | None):
+    """(markdown, media) for a rich send, or None when the message must be copied the old way.
+    media = (file_id, kind) with kind photo / video / animation."""
+    if src is None:
+        return (text, None) if text else None
+    entities = src.entities or src.caption_entities or []
+    if any(e.type not in PLAIN_ENTITIES for e in entities):
+        return None                                       # formatted message: a normal copy keeps it exactly
+    raw = src.text or src.caption or ""
+    if src.photo:
+        media = (src.photo[-1].file_id, "photo")
+    elif src.animation:
+        media = (src.animation.file_id, "animation")
+    elif src.video:
+        media = (src.video.file_id, "video")
+    elif src.text:
+        media = None
+    else:
+        return None
+    if not raw and media is None:
+        return None
+    return raw, media
 
 
 def url_only_markup(markup: InlineKeyboardMarkup | None) -> InlineKeyboardMarkup | None:
@@ -69,10 +130,22 @@ def url_only_markup(markup: InlineKeyboardMarkup | None) -> InlineKeyboardMarkup
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
-async def _send_one(bot, chat_id: int, forward: bool, src: Message | None, text: str | None, markup) -> str:
+async def _send_one(bot, chat_id: int, forward: bool, src: Message | None, text: str | None, markup,
+                    limiter: Limiter, rich=None, spoiler: bool = False) -> str:
     """Returns 'ok', 'blocked' (user blocked the bot / bot was removed) or 'failed'."""
-    for attempt in range(2):
+    for attempt in range(3):
+        await limiter.wait()
         try:
+            if rich is not None:
+                try:
+                    md, media = rich
+                    await send_rich(bot, chat_id, md, media=media, reply_markup=markup, spoiler=spoiler)
+                    return "ok"
+                except (TelegramNotFound, TelegramBadRequest) as e:
+                    msg = str(e).lower()
+                    if "chat not found" in msg or "deactivated" in msg or "kicked" in msg:
+                        raise
+                    log.debug("rich send to %s failed, using normal send: %s", chat_id, e)
             if src is not None:
                 if forward:
                     await bot.forward_message(chat_id, src.chat.id, src.message_id)
@@ -87,9 +160,9 @@ async def _send_one(bot, chat_id: int, forward: bool, src: Message | None, text:
                     await bot.send_message(chat_id, text, parse_mode=None)       # broken HTML: send as plain text
             return "ok"
         except TelegramRetryAfter as e:
-            if attempt:
+            limiter.pause(e.retry_after + 1)          # everybody waits, then this send is retried
+            if attempt == 2:
                 return "failed"
-            await asyncio.sleep(e.retry_after + 1)
         except TelegramForbiddenError:
             return "blocked"
         except TelegramBadRequest as e:
@@ -108,24 +181,41 @@ async def _run(bot, status: Message, mode: str, targets: list[int], src: Message
     global _running
     forward = MODES[mode][0]
     markup = url_only_markup(src.reply_markup) if (src is not None and not forward) else None
-    ok = blocked = failed = 0
+    rich = None if forward else rich_source(src, text if src is None else None)
+    spoiler = bool(src is not None and src.has_media_spoiler)
+    count = {"ok": 0, "blocked": 0, "failed": 0}
     started = time.monotonic()
     total = len(targets)
-    try:
-        for i, chat_id in enumerate(targets, 1):
-            res = await _send_one(bot, chat_id, forward, src, text, markup)
-            if res == "ok":
-                ok += 1
-            elif res == "blocked":
-                blocked += 1
-            else:
-                failed += 1
-            if i % PROGRESS_EVERY == 0 and i < total:
+    limiter = Limiter(RATE)
+    queue: asyncio.Queue = asyncio.Queue()
+    for chat_id in targets:
+        queue.put_nowait(chat_id)
+
+    async def worker() -> None:
+        while True:
+            try:
+                chat_id = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            count[await _send_one(bot, chat_id, forward, src, text, markup, limiter, rich, spoiler)] += 1
+
+    async def progress() -> None:
+        last = -1
+        while True:
+            await asyncio.sleep(PROGRESS_EVERY)
+            done = sum(count.values())
+            if done != last:
+                last = done
                 try:
-                    await status.edit_text(f"<b>Broadcasting...</b>\n{i}/{total} done")
+                    await status.edit_text(f"<b>Broadcasting...</b>\n{done}/{total} done")
                 except TelegramAPIError:
                     pass
-            await asyncio.sleep(SEND_GAP)
+
+    ticker = asyncio.create_task(progress())
+    try:
+        await asyncio.gather(*(worker() for _ in range(min(WORKERS, total))))
+        ticker.cancel()
+        ok, blocked, failed = count["ok"], count["blocked"], count["failed"]
         secs = int(time.monotonic() - started)
         summary = (f"Mode : {mode}\nTotal : {total}\nSent : {ok}\n"
                    f"Blocked / removed : {blocked}\nFailed : {failed}\nTime : {secs}s")
@@ -142,10 +232,11 @@ async def _run(bot, status: Message, mode: str, targets: list[int], src: Message
     except Exception:
         log.exception("broadcast crashed")
         try:
-            await status.edit_text(f"<b>Broadcast stopped</b>\nSent {ok}/{total} before an error. See the log.")
+            await status.edit_text(f"<b>Broadcast stopped</b>\nSent {count['ok']}/{total} before an error. See the log.")
         except TelegramAPIError:
             pass
     finally:
+        ticker.cancel()
         _running = False
 
 
@@ -155,8 +246,9 @@ async def otbroad_cmd(m: Message, command: CommandObject):
     if not m.from_user or m.from_user.id != OWNER_ID:
         return                                            # owner only: stay silent for everyone else
     args = (command.args or "").strip()
-    mode, _, rest = args.partition(" ")
-    mode = mode.lower()
+    parts = args.split(None, 1)                           # also works when the text starts on a new line
+    mode = parts[0].lower() if parts else ""
+    rest = parts[1] if len(parts) > 1 else ""
     if mode not in MODES:
         return await m.reply(MODE_HELP)
     forward, to_users, to_groups = MODES[mode]
@@ -183,3 +275,159 @@ async def otbroad_cmd(m: Message, command: CommandObject):
     _running = True
     status = await m.reply(f"<b>Broadcasting...</b>\n0/{len(targets)} done")
     asyncio.create_task(_run(m.bot, status, mode, targets, src, None if src is not None else text))
+
+
+# ───────────── /stats (staff) ─────────────
+def _growth(today: int, yesterday: int) -> str:
+    diff = today - yesterday
+    if yesterday:
+        return f"{diff:+d} ({diff / yesterday * 100:+.0f}%) vs yesterday"
+    return f"{diff:+d} vs yesterday"
+
+
+async def simple_stats(m: Message):
+    """What everyone sees: total characters and the bot's ping, plain text (no table)."""
+    t0 = time.perf_counter()
+    sent = await m.reply("Checking...")
+    ping = (time.perf_counter() - t0) * 1000
+    text = f"<b>Bot stats</b>\nTotal characters: <b>{await db.count_characters()}</b>\nPing: <b>{ping:.0f} ms</b>"
+    try:
+        await sent.edit_text(text)
+    except TelegramAPIError:
+        await m.reply(text)
+
+
+async def _reply_rich(m: Message, md: str, html: str) -> None:
+    """Rich message reply (same topic, threaded to the command) with HTML fallback."""
+    if RICH_MESSAGES:
+        try:
+            await send_rich(m.bot, m.chat.id, md, reply_to_message_id=m.message_id,
+                            message_thread_id=m.message_thread_id if m.is_topic_message else None)
+            return
+        except Exception as e:
+            log.warning("rich reply failed in chat %s, using HTML fallback: %s", m.chat.id, e)
+    await m.reply(html)
+
+
+@router.message(Command("stats"))
+async def stats_cmd(m: Message):
+    """Staff only. Owner: full stats everywhere. Co-owners and bot admins: full stats in DM, total characters
+    and ping in groups. Normal users are ignored (no reply)."""
+    uid = m.from_user.id if m.from_user else 0
+    if not uid:
+        return
+    if uid != OWNER_ID and uid not in CO_OWNERS:
+        try:
+            from waifu import allowed        # lazy: waifu may import this module
+            if not await allowed(uid):          # normal users: ignored, no reply
+                return
+        except Exception:
+            log.exception("/stats admin check failed")
+            return
+    full = uid == OWNER_ID or m.chat.type == ChatType.PRIVATE
+    if not full:
+        return await simple_stats(m)
+    await owner_stats(m)
+
+
+_elig_cache: dict[int, tuple[float, int | None]] = {}      # chat id -> (time, member count)
+ELIG_TTL = 600.0
+
+
+async def eligible_groups(bot) -> tuple[int, int, int]:
+    """Groups with drops switched on, split by the member rule: (eligible, too small, unknown).
+    Eligible = drops on and at least drop.MIN_GROUP_MEMBERS members. Counts are cached for 10 minutes."""
+    import drop
+    ids = await db.drop_enabled_group_ids()
+    sem = asyncio.Semaphore(10)
+    now = time.monotonic()
+
+    async def count(cid: int) -> int | None:
+        hit = _elig_cache.get(cid)
+        if hit and now - hit[0] < ELIG_TTL:
+            return hit[1]
+        async with sem:
+            try:
+                n = await bot.get_chat_member_count(cid)
+            except TelegramAPIError:
+                n = None                      # bot removed from the group, or Telegram will not say
+        _elig_cache[cid] = (now, n)
+        return n
+
+    counts = await asyncio.gather(*(count(c) for c in ids))
+    ok = sum(1 for n in counts if n is not None and n >= drop.MIN_GROUP_MEMBERS)
+    small = sum(1 for n in counts if n is not None and n < drop.MIN_GROUP_MEMBERS)
+    return ok, small, len(counts) - ok - small
+
+
+async def owner_stats(m: Message):
+    import drop
+    s = await db.full_stats()
+    elig, small, unknown = await eligible_groups(m.bot)
+    avg = s["copies"] / s["collectors"] if s["collectors"] else 0
+    rar = [(name, s["by_rarity"].get(name, 0)) for name, *_ in RARITIES]
+    rar += [(k, v) for k, v in s["by_rarity"].items() if k not in {n for n, _ in rar}]
+    rar = [(n, c) for n, c in rar if c]
+
+    rows = [
+        ("Users", [
+            ("Total", s["users"]),
+            ("New today", s["users_today"]),
+            ("Growth today", _growth(s["users_today"], s["users_yesterday"])),
+            ("New yesterday", s["users_yesterday"]),
+            ("New last 7 days", s["users_7d"]),
+            ("New last 30 days", s["users_30d"]),
+            ("With characters", s["collectors"]),
+            ("Daily claims, last 24h", s["daily_24h"]),
+            ("Daily claims, last 7 days", s["users_active_daily_7d"]),
+        ]),
+        ("Groups", [
+            ("Total", s["chats"]),
+            ("Added today", s["chats_today"]),
+            ("Growth today", _growth(s["chats_today"], s["chats_yesterday"])),
+            ("Added last 7 days", s["chats_7d"]),
+            ("Drops enabled", s["chats_drop_on"]),
+            (f"Eligible for drops ({drop.MIN_GROUP_MEMBERS}+ members)", elig),
+            ("Enabled but too small", small),
+            ("Enabled, count unavailable", unknown),
+            ("Drops disabled", s["chats_drop_off"]),
+            ("Drops waiting now", s["drops_live"]),
+        ]),
+        ("Characters", [
+            ("Total", s["chars"]),
+            ("Waifus", s["waifus"]),
+            ("Husbandos", s["husbandos"]),
+            ("Series", s["series"]),
+            ("Added today", s["chars_today"]),
+            ("Added last 7 days", s["chars_7d"]),
+            ("Unique owned by someone", s["owned_unique"]),
+        ]),
+        ("Economy", [
+            ("Copies owned", s["copies"]),
+            ("Average per collector", f"{avg:.1f}"),
+            (f"{CURRENCY_NAME} in circulation", f"{s['nex_total']:,}"),
+            ("Bot admins", s["admins"]),
+        ]),
+    ]
+    try:
+        lb = json.loads(await db.get_setting("last_broadcast") or "{}")
+    except Exception:
+        lb = {}
+    if lb:
+        when = datetime.fromtimestamp(lb["at"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        rows.append(("Last broadcast", [
+            ("When", when),
+            ("Mode", lb.get("mode", "?")),
+            ("Sent", f"{lb.get('ok', 0)}/{lb.get('total', 0)}"),
+            ("Blocked / removed", lb.get("blocked", 0)),
+            ("Failed", lb.get("failed", 0)),
+        ]))
+    md = "## Bot stats\n\n"
+    html = "<b>Bot stats</b>\n(today is the UTC day)\n"
+    for title, items in rows:
+        md += f"**{title}**\n\n| Stat | Value |\n|---|---:|\n" + "\n".join(f"| {esc(k)} | {esc(str(v))} |" for k, v in items) + "\n\n"
+        html += f"\n<b>{title}</b>\n<blockquote>" + "\n".join(f"{escape(k)}: <b>{escape(str(v))}</b>" for k, v in items) + "</blockquote>"
+    if rar:
+        md += "**Characters by rarity**\n\n| Rarity | Count |\n|---|---:|\n" + "\n".join(f"| {esc(n)} | {c} |" for n, c in rar)
+        html += "\n\n<b>Characters by rarity</b>\n<blockquote>" + "\n".join(f"{escape(n)}: <b>{c}</b>" for n, c in rar) + "</blockquote>"
+    await _reply_rich(m, md.strip(), html)
