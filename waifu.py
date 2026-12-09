@@ -4,7 +4,11 @@ Own router: otaku.py only does `import waifu` and `dp.include_router(waifu.route
 Every upload is also posted with the picture to the database group (DB_GROUP).
 """
 import asyncio
+import json
 import logging
+import os
+import uuid
+from types import SimpleNamespace
 import re
 import unicodedata
 from collections import Counter
@@ -20,7 +24,7 @@ from aiogram.types import (
 
 import dbase as db
 import watermark as wm
-from configaration import OWNER_ID, CO_OWNERS, DB_GROUP, RARITIES, SUB_RARITIES, SUB_RULES, RICH_MESSAGES
+from configaration import OWNER_ID, CO_OWNERS, DB_GROUP, UPLOAD_CHAT_ID, UPLOAD_REWARD_NEX, RARITIES, SUB_RARITIES, SUB_RULES, RICH_MESSAGES
 from minigame import notice
 from richmsg import edit_rich, esc, send_rich
 
@@ -396,7 +400,11 @@ def preview_kb(tok: str, st: dict, styled: bool = True) -> InlineKeyboardMarkup:
 async def upload_cmd(m: Message, command: CommandObject):
     global _upl_counter
     u = m.from_user
-    if not await allowed(u.id if u else None):
+    if not u:
+        return
+    if not await allowed(u.id):
+        return await submit_upload(m, command)         # members: sent to the upload group for approval
+    if m.chat.id != UPLOAD_CHAT_ID:                    # admins upload only in the upload group
         return
     found = media_of(m.reply_to_message) or media_of(m)
     if not found:
@@ -436,6 +444,7 @@ async def finish_upload(bot, st: dict, user) -> str:
     cid = await db.add_character(st["name"], st["series"], "waifu", st["rarity"], st["sub"], st["file_id"],
                                  user.id, user.first_name, st["kind"], st.get("fill_id"))
     c = await db.get_character(cid)
+    st["_cid"] = cid
     warn = ""
     try:
         post, stamped = await stamped_post(bot, c, st["kind"], st["file_id"])
@@ -458,7 +467,7 @@ async def finish_upload(bot, st: dict, user) -> str:
 @router.callback_query(F.data.startswith("up:"))
 async def upload_cb(call: CallbackQuery):
     p = (call.data or "").split(":")
-    if len(p) != 3 or not call.message:
+    if len(p) != 3 or not call.message or call.message.chat.id != UPLOAD_CHAT_ID:
         return await call.answer()
     tok, act = p[1], p[2]
     st = UPLOADS.get(tok)
@@ -512,6 +521,194 @@ async def upload_cb(call: CallbackQuery):
         if "not modified" not in str(e).lower():
             raise
     await call.answer()
+
+
+# ───────────── member uploads: approval in the upload group ─────────────
+# A member's /upload is posted in UPLOAD_CHAT_ID with Accept / Reject / Contact Artist and pinned.
+# Accept adds the character (artist = the member) and pays UPLOAD_REWARD_NEX. Saved to a file so
+# pending requests survive a restart.
+SUBS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pending_uploads.json")
+MAX_PENDING_PER_USER = 5
+
+
+def _subs_load() -> dict[str, dict]:
+    try:
+        with open(SUBS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+SUBS: dict[str, dict] = _subs_load()
+
+
+def _subs_save() -> None:
+    try:
+        with open(SUBS_FILE, "w", encoding="utf-8") as f:
+            json.dump(SUBS, f)
+    except Exception as e:
+        log.warning("could not save %s: %s", SUBS_FILE, e)
+
+
+async def pay_nex(uid: int, amount: int, username: str | None = None, first_name: str = "") -> bool:
+    """Add Nex with dbase.add_nex (creates the user row first if the member never used the bot)."""
+    try:
+        async with db.nex_lock:
+            if await db.get_user_name(uid) is None:
+                await db.upsert_user(uid, username or None, first_name or "Unknown")
+            await db.add_nex(uid, amount)
+        return True
+    except Exception:
+        log.exception("could not pay %s Nex to %s", amount, uid)
+        return False
+
+
+def sub_caption(sub: dict, status: str = "") -> str:
+    c = {"anime": sub["series"], "name": sub["name"], "rarity": sub["rarity"], "sub_rarity": sub["sub"]}
+    text = (
+        "<b>New upload request</b>\n\n"
+        f"<b>SERIES :</b> {escape(sub['series'])}\n"
+        f"<b>NAME :</b> {escape(sub['name'])}\n"
+        f"<b>RARITY :</b> {rarity_label(c['rarity'])}\n"
+        f"<b>SUB-RARITY :</b> {sub_label(c['sub_rarity'])}\n\n"
+        f"<b>~ Artist 🎨 :</b> {mention(sub['uid'], sub['uname'])}"
+    )
+    if sub.get("similar"):
+        text += f"\n\n<i>Similar series exists: {escape(', '.join(sub['similar']))}</i>"
+    if status:
+        text += f"\n\n{status}"
+    return text
+
+
+def sub_kb(tok: str, sub: dict, styled: bool = True) -> InlineKeyboardMarkup:
+    link = f"https://t.me/{sub['uusername']}" if sub.get("uusername") else f"tg://user?id={sub['uid']}"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [_b("Accept", f"sb:{tok}:a", "success", styled), _b("Reject", f"sb:{tok}:r", "danger", styled)],
+        [InlineKeyboardButton(text="Contact Artist", url=link)],
+    ])
+
+
+async def submit_upload(m: Message, command: CommandObject):
+    u = m.from_user
+    found = media_of(m.reply_to_message) or media_of(m)
+    if not found:
+        return await notice(m, "Usage", USAGE.split("Optional 5th")[0].rstrip())
+    parts = [p.strip() for p in (command.args or "").split("|")]
+    if len(parts) < 3 or not parts[0] or not parts[1]:
+        return await notice(m, "Usage", USAGE.split("Optional 5th")[0].rstrip())
+    series, name = parts[0], parts[1]
+    rarity = find_rarity(parts[2])
+    if not rarity:
+        return await notice(m, "Unknown rarity", "Use /rarity to see the list, or a number 1-9.")
+    sub = find_sub(parts[3]) if len(parts) > 3 else None
+    if sub is False:
+        return await notice(m, "Unknown sub-rarity", "Use /rarity then Sub rarities, or - for none.")
+    if sub and sub not in allowed_subs(rarity):
+        return await notice(m, "Sub-rarity not allowed", sub_rule_text(rarity))
+    if sum(1 for s_ in SUBS.values() if s_["uid"] == u.id) >= MAX_PENDING_PER_USER:
+        return await notice(m, "Too many pending", f"You already have {MAX_PENDING_PER_USER} uploads waiting for approval.")
+
+    cat = await series_catalog()
+    k = series_key(series)
+    similar: list[str] = []
+    if k in cat:
+        series = cat[k]["name"]                     # reuse the existing spelling
+    else:
+        similar = series_close(k, cat)
+
+    kind, file_id = found
+    tok = uuid.uuid4().hex[:8]
+    entry = {"uid": u.id, "uname": u.first_name or "Unknown", "uusername": u.username or "",
+             "series": series, "name": name, "rarity": rarity, "sub": sub,
+             "kind": kind, "file_id": file_id, "similar": similar}
+    try:
+        post = await with_styles(lambda s: send_media(
+            (m.bot, UPLOAD_CHAT_ID), kind, file_id, sub_caption(entry), reply_markup=sub_kb(tok, entry, s)))
+    except Exception as e:
+        log.warning("could not post upload request to %s: %s", UPLOAD_CHAT_ID, e)
+        return await notice(m, "Failed", "Could not send your upload for approval. Try again later.")
+    entry["msg_id"] = post.message_id
+    SUBS[tok] = entry
+    _subs_save()
+    try:
+        await m.bot.pin_chat_message(UPLOAD_CHAT_ID, post.message_id, disable_notification=False)
+    except Exception as e:
+        log.warning("could not pin upload request: %s (bot needs Pin Messages right)", e)
+    await notice(m, "Sent for approval",
+                 f"{name} is waiting for an admin. If it is accepted you get {UPLOAD_REWARD_NEX} Nex.")
+
+
+async def _unpin(bot, msg_id: int) -> None:
+    try:
+        await bot.unpin_chat_message(UPLOAD_CHAT_ID, msg_id)
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("sb:"))
+async def submission_cb(call: CallbackQuery):
+    p = (call.data or "").split(":")
+    if len(p) != 3 or not call.message or call.message.chat.id != UPLOAD_CHAT_ID:
+        return await call.answer()
+    if not await allowed(call.from_user.id):
+        return await call.answer("Admins only.", show_alert=True)
+    tok, act = p[1], p[2]
+    sub = SUBS.pop(tok, None)                        # also stops double taps
+    if not sub:
+        return await call.answer("Already handled or expired.", show_alert=True)
+    _subs_save()
+    bot, msg = call.bot, call.message
+    who = mention(call.from_user.id, call.from_user.first_name or "Admin")
+
+    async def set_caption(text: str):
+        try:
+            await bot.edit_message_caption(chat_id=UPLOAD_CHAT_ID, message_id=msg.message_id,
+                                           caption=text, reply_markup=None)
+        except Exception as e:
+            log.warning("caption edit failed: %s", e)
+
+    async def tell_artist(text: str):
+        try:
+            await bot.send_message(sub["uid"], text)
+        except Exception:
+            pass                                      # artist never started the bot
+
+    if act == "r":
+        await set_caption(sub_caption(sub, f"❌ <b>Rejected</b> by {who}"))
+        await _unpin(bot, msg.message_id)
+        await tell_artist(f"<b>Upload rejected</b>\n{escape(sub['name'])} ({escape(sub['series'])}) was not accepted.")
+        return await call.answer("Rejected")
+
+    if act != "a":
+        SUBS[tok] = sub
+        _subs_save()
+        return await call.answer()
+    await call.answer("Uploading...")
+    await set_caption(sub_caption(sub, "<b>Uploading...</b>"))
+    st = {"name": sub["name"], "series": sub["series"], "rarity": sub["rarity"], "sub": sub["sub"],
+          "kind": sub["kind"], "file_id": sub["file_id"], "fill_id": None}
+    try:
+        await finish_upload(bot, st, SimpleNamespace(id=sub["uid"], first_name=sub["uname"]))
+    except Exception:
+        log.exception("accepting upload failed")
+        SUBS[tok] = sub                               # put it back, buttons again
+        _subs_save()
+        try:
+            await with_styles(lambda s: bot.edit_message_caption(
+                chat_id=UPLOAD_CHAT_ID, message_id=msg.message_id,
+                caption=sub_caption(sub, "⚠️ <b>Upload failed, press Accept again.</b>"),
+                reply_markup=sub_kb(tok, sub, s)))
+        except Exception:
+            pass
+        return
+    paid = await pay_nex(sub["uid"], UPLOAD_REWARD_NEX, sub.get("uusername"), sub["uname"])
+    cid = st.get("_cid")
+    status = f"✅ <b>Accepted</b> by {who} · ID <code>{cid}</code>\n"
+    status += f"+{UPLOAD_REWARD_NEX} Nex paid" if paid else "⚠️ Nex could not be paid (check the bot log)"
+    await set_caption(sub_caption(sub, status))
+    await _unpin(bot, msg.message_id)
+    await tell_artist(f"<b>Upload accepted</b>\n{escape(sub['name'])} is now ID {cid}."
+                      + (f"\nYou got {UPLOAD_REWARD_NEX} Nex." if paid else ""))
 
 
 # ───────────── duplicate series tools ─────────────
@@ -800,7 +997,7 @@ async def gaps_cmd(m: Message):
 
 
 # ───────────── /edit panel ─────────────
-@router.message(Command("edit"))
+@router.message(Command("edit"), F.chat.id == UPLOAD_CHAT_ID)
 async def edit_cmd(m: Message, command: CommandObject):
     if not await allowed(m.from_user.id if m.from_user else None):
         return
@@ -824,7 +1021,7 @@ async def edit_cmd(m: Message, command: CommandObject):
 async def edit_cb(call: CallbackQuery):
     if not await allowed(call.from_user.id):
         return await call.answer("Admins only.", show_alert=True)
-    if not call.message:
+    if not call.message or call.message.chat.id != UPLOAD_CHAT_ID:
         return await call.answer()
     try:
         _, act, cid, *rest = call.data.split(":")
@@ -927,12 +1124,12 @@ async def edit_cb(call: CallbackQuery):
 
 # ───────────── text / picture input for the panel ─────────────
 def _waiting(m: Message) -> bool:
-    if not m.from_user or m.from_user.id not in PENDING:
+    if m.chat.id != UPLOAD_CHAT_ID or not m.from_user or m.from_user.id not in PENDING:
         return False
     return not (m.text and m.text.startswith("/"))
 
 
-@router.message(Command("cancel"), F.from_user.id.func(lambda i: i in PENDING))
+@router.message(Command("cancel"), F.chat.id == UPLOAD_CHAT_ID, F.from_user.id.func(lambda i: i in PENDING))
 async def cancel_cmd(m: Message):
     _, cid, chat_id, msg_id = PENDING.pop(m.from_user.id)
     c = await db.get_character(cid)
