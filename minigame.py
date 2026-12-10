@@ -31,7 +31,7 @@ from configaration import (
     MINES_ICON_HIDDEN, MINES_ICON_TILE, MINES_ICON_BOMB, MINES_ICON_BLAST,
     SLOT_MAX_SPINS, SLOT_WINDOW, SLOT_LIMIT_COOLDOWN, SLOT_REWARD_JACKPOT, SLOT_REWARD_TRIPLE, SLOT_REWARD_TWO_SEVENS,
     SLOT_REWARD_PAIR, SLOT_REWARD_NONE,
-    GUESS_DAILY_CAP, GUESS_REWARD, GUESS_SECONDS,
+    GAME_DAILY_NEX_CAP, GUESS_REWARD, GUESS_SECONDS,
 )
 
 router = Router()
@@ -464,8 +464,8 @@ async def slot_cmd(m: Message):
 # Whoever types the character's name first in the chat within GUESS_SECONDS wins GUESS_REWARD Nex. Wrong guesses
 # are ignored silently (they pass on to other handlers). One game per chat at a time, no cooldown between games.
 # The picture message is NOT edited afterwards: the result is a separate rich reply (heading, quote, time, dividers).
-# Daily cap: GUESS_DAILY_CAP paid wins per user per UTC day, kept in the database (whoami_wins); wins over the cap
-# pay nothing and are not counted. Stats for /topwho (harem.py): whoami_wins (correct guesses), whoami_stats
+# Daily cap: GAME_DAILY_NEX_CAP Nex per user per UTC day, shared with Scramble (db.game_nex_add); past it they can still
+# play but nothing is paid. Stats for /topwho (harem.py): whoami_wins (paid wins), whoami_stats
 # (finished games for the starter and the winner, fastest correct guess).
 # Guesses are plain messages, so BotFather privacy mode must be disabled (same as drops).
 # drop.py and waifu.py import this module, so their helpers are imported inside the functions (no import cycle).
@@ -597,29 +597,31 @@ async def whoami_win(m: Message):
     secs = max(0.1, round(time.time() - g.started, 2))
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     sym = CURRENCY_SYMBOL
-    paid, today = False, GUESS_DAILY_CAP
+    pay, today = 0, GAME_DAILY_NEX_CAP
     try:
         await db.upsert_user(u.id, u.username, u.first_name)
-        paid, today = await db.game_reward_add(u.id, day, GUESS_DAILY_CAP)   # cap shared with Scramble
+        pay, today = await db.game_nex_add(u.id, day, GUESS_REWARD, GAME_DAILY_NEX_CAP)   # cap shared with Scramble
+        paid = pay > 0
         if paid:
             await db.whoami_win_add(u.id, day, 10 ** 9)      # /topwho counts paid wins only, as before
             async with db.nex_lock:
-                await db.add_nex(u.id, GUESS_REWARD)
+                await db.add_nex(u.id, pay)
             await db.whoami_best(u.id, secs)
         for pid in {u.id, g.starter_id}:            # a finished game counts for the starter and the winner
             await db.whoami_game_add(pid)
     except Exception:
         log.exception("whoami stats / reward failed for %s", u.id)
         paid = False
+        pay = 0
 
     n, tail = name_tag(c), f"{c['anime']} - {rarity_label(c['rarity'])}"
     who_md = f"[{esc(u.first_name)}](tg://user?id={u.id})"
     if paid:
-        rew_md, rew_h = f"{GUESS_REWARD} {sym}", f"{GUESS_REWARD} {sym}"
-        foot = f"Today {today}/{GUESS_DAILY_CAP} rewards (shared with Scramble)"
+        rew_md, rew_h = f"{pay} {sym}", f"{pay} {sym}"
+        foot = f"Today {today}/{GAME_DAILY_NEX_CAP} {sym} (shared with Scramble)"
     else:
-        rew_md = rew_h = "None, daily reward limit reached"
-        foot = f"Daily reward limit of {GUESS_DAILY_CAP} reached (shared with Scramble), you can still play for fun"
+        rew_md = rew_h = "None, daily limit reached"
+        foot = f"Daily limit of {GAME_DAILY_NEX_CAP} {sym} reached (shared with Scramble), you can still play for fun"
     md = (f"## Correct, {who_md}!\n\n### You guessed the character\n\n---\n\n"
           f"> **{esc(n)}**\n>\n> {esc(tail)}\n\n"
           f"**Time Taken :** {secs:.2f}s\n\n**Reward :** {esc(rew_md)}\n\n---\n\n###### {esc(foot)}")

@@ -48,7 +48,8 @@ MINES_MIN_CASHOUT = 3              # safe tiles to open before cash out unlocks
 # Guess game (/guess) - spoiler picture, type the name in the chat
 GUESS_SECONDS = 30                 # time to guess
 GUESS_REWARD = 5                   # Nex for the first correct guess
-GUESS_DAILY_CAP = 10               # paid rewards per user per day (UTC), SHARED by /whoami and Scramble; after the cap they can still play but nothing is paid
+GAME_DAILY_NEX_CAP = 1500          # max Nex a user can earn per day (UTC) from /whoami + Scramble together; after it they can still play, no reward
+GUESS_DAILY_CAP = GAME_DAILY_NEX_CAP   # old name, kept so other files that import it still work
 
 # Leaderboard (/topplayers)
 TOPPLAYERS_COUNT = 10             # players shown
