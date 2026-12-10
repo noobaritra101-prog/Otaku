@@ -8,7 +8,7 @@ UPLOAD_CHAT_ID = -1005946990281     # admin /upload + /edit only work here; memb
 UPLOAD_REWARD_NEX = 50              # Nex paid to a member for every accepted upload
 DB_GROUP = "otaku_db"              # database group: every upload is posted here with the picture (bot must be admin)
 OWNER_ID = 5716292610
-CO_OWNERS = [5583111696, 7964904329, 5135583260, 8748582210]   # same rights as the owner in waifu.py
+CO_OWNERS = [5583111696, 7964904329, 5135583260, 8748582210]
 
 DB_PATH = "otaku_nexus.db"
 BACKUP_GROUP = "otaku_file"        # backup group (without @): bot must be admin with Pin + Delete rights
@@ -48,7 +48,7 @@ MINES_MIN_CASHOUT = 3              # safe tiles to open before cash out unlocks
 # Guess game (/guess) - spoiler picture, type the name in the chat
 GUESS_SECONDS = 30                 # time to guess
 GUESS_REWARD = 5                   # Nex for the first correct guess
-GUESS_DAILY_CAP = 10               # paid wins per user per day (UTC), max 50 Nex a day; wins over the cap pay nothing and are not counted
+GUESS_DAILY_CAP = 10               # paid rewards per user per day (UTC), SHARED by /whoami and Scramble; after the cap they can still play but nothing is paid
 
 # Leaderboard (/topplayers)
 TOPPLAYERS_COUNT = 10             # players shown

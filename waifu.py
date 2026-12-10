@@ -19,7 +19,7 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
-    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaAnimation,
+    CallbackQuery, LinkPreviewOptions, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaAnimation,
     BufferedInputFile, InputMediaPhoto, InputMediaVideo, Message,
 )
 
@@ -242,6 +242,25 @@ async def rm_admin_cmd(m: Message):
         return await notice(m, "Usage", "Reply to an admin with /rmadmin")
     await db.del_admin(r.from_user.id)
     await notice(m, "Admin removed", f"{r.from_user.first_name} can no longer upload.")
+
+
+@router.message(Command("admins", "botadmins"))
+async def admins_cmd(m: Message):
+    if not await allowed(m.from_user.id if m.from_user else None):
+        return
+
+    async def line(i: int, uid: int) -> str:
+        name = await db.get_user_name(uid) or str(uid)
+        return f"{i}) {mention(uid, name)} · <code>{uid}</code>"
+
+    owner = await line(1, OWNER_ID)
+    co = [await line(i, uid) for i, uid in enumerate(sorted(set(CO_OWNERS) - {OWNER_ID}), 1)]
+    adm_ids = [u for u in await db.list_admins() if u != OWNER_ID and u not in CO_OWNERS]
+    adm = [await line(i, uid) for i, uid in enumerate(adm_ids, 1)]
+    text = ("<b>Owner</b>\n" + owner +
+            f"\n\n<b>Co-owners ({len(co)})</b>\n" + ("\n".join(co) if co else "None") +
+            f"\n\n<b>Admins ({len(adm)})</b>\n" + ("\n".join(adm) if adm else "None"))
+    await m.reply(text, link_preview_options=LinkPreviewOptions(is_disabled=True))
 
 
 # ───────────── /upload ─────────────
@@ -826,18 +845,18 @@ async def mergeseries_cmd(m: Message, command: CommandObject):
     """/mergeseries Old | New : every character whose series is Old (any spelling of it) gets the series New."""
     parts = [x.strip() for x in (command.args or "").split("|")]
     if len(parts) != 2 or not parts[0] or not parts[1]:
-        return await notice(m, "Usage", "/mergeseries Wrong series | Right series")
+        return await notice(m, "Usage", "/mergeseries Wrong series | Right series", quote=False)
     old, new = parts
     cat = await series_catalog()
     entry = cat.get(series_key(old))
     if not entry:
-        return await notice(m, "Not found", f"No series called {old}.")
+        return await notice(m, "Not found", f"No series called {old}.", quote=False)
     target = cat.get(series_key(new))
     new = target["name"] if target else new          # reuse the existing spelling when the target exists
     ids = await db.rename_series(list(entry["spellings"]), new)
     if not ids:
-        return await notice(m, "Nothing to change", "Those characters already use that series name.")
-    await notice(m, "Series merged", f"{len(ids)} characters moved to {new}. Database posts are updating.")
+        return await notice(m, "Nothing to change", "Those characters already use that series name.", quote=False)
+    await notice(m, "Series merged", f"{len(ids)} characters moved to {new}. Database posts are updating.", quote=False)
     for cid in ids:                                   # keep the posts in the database group in line
         c = await db.get_character(cid)
         if c:

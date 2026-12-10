@@ -60,12 +60,23 @@ async def rich_reply_to(bot, chat_id: int, msg_id: int, thread: int | None, md: 
         reply_parameters=ReplyParameters(message_id=msg_id, allow_sending_without_reply=True))
 
 
-async def notice(m: Message, title: str, text: str) -> None:
-    """Short rich notice (heading + quote) replying to the command."""
-    await rich_reply_to(
-        m.bot, m.chat.id, m.message_id, topic_id(m),
-        f"### {esc(title)}\n\n> {esc(text)}",
-        f"<b>{escape(title)}</b>\n<blockquote>{escape(text)}</blockquote>")
+async def notice(m: Message, title: str, text: str, quote: bool = True) -> None:
+    """Short rich notice (heading + quote) replying to the command. quote=False gives plain text, no quote box."""
+    if quote:
+        md, html = f"### {esc(title)}\n\n> {esc(text)}", f"<b>{escape(title)}</b>\n<blockquote>{escape(text)}</blockquote>"
+    else:
+        md, html = f"### {esc(title)}\n\n{esc(text)}", f"<b>{escape(title)}</b>\n{escape(text)}"
+    await rich_reply_to(m.bot, m.chat.id, m.message_id, topic_id(m), md, html)
+
+
+def post_url(chat, msg_id: int, thread: int | None = None) -> str | None:
+    """Link to a message in a group. None for small groups that have no message links."""
+    if getattr(chat, "username", None):
+        return f"https://t.me/{chat.username}/{msg_id}"
+    cid = str(chat.id)
+    if not cid.startswith("-100"):
+        return None
+    return f"https://t.me/c/{cid[4:]}/{thread}/{msg_id}" if thread else f"https://t.me/c/{cid[4:]}/{msg_id}"
 
 
 def fmt_wait(sec: int) -> str:
@@ -504,7 +515,14 @@ async def whoami_cmd(m: Message):
         return
     cid = m.chat.id
     if cid in _guess_games or cid in _guess_busy:
-        return await notice(m, "Who am I", "A game is already running here.")
+        g = _guess_games.get(cid)
+        url = post_url(m.chat, g.msg_id, g.thread) if g else None
+        if not url:
+            return await notice(m, "Who am I", "A game is already running here.")
+        return await m.bot.send_message(                  # same text as before + a Check button to the guess post
+            cid, "<b>Who am I</b>\nA game is already running here.", message_thread_id=topic_id(m),
+            reply_parameters=ReplyParameters(message_id=m.message_id, allow_sending_without_reply=True),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Check", url=url)]]))
 
     _guess_busy.add(cid)
     try:
@@ -582,8 +600,9 @@ async def whoami_win(m: Message):
     paid, today = False, GUESS_DAILY_CAP
     try:
         await db.upsert_user(u.id, u.username, u.first_name)
-        paid, today = await db.whoami_win_add(u.id, day, GUESS_DAILY_CAP)
+        paid, today = await db.game_reward_add(u.id, day, GUESS_DAILY_CAP)   # cap shared with Scramble
         if paid:
+            await db.whoami_win_add(u.id, day, 10 ** 9)      # /topwho counts paid wins only, as before
             async with db.nex_lock:
                 await db.add_nex(u.id, GUESS_REWARD)
             await db.whoami_best(u.id, secs)
@@ -597,10 +616,10 @@ async def whoami_win(m: Message):
     who_md = f"[{esc(u.first_name)}](tg://user?id={u.id})"
     if paid:
         rew_md, rew_h = f"{GUESS_REWARD} {sym}", f"{GUESS_REWARD} {sym}"
-        foot = f"Today {today}/{GUESS_DAILY_CAP} wins"
+        foot = f"Today {today}/{GUESS_DAILY_CAP} rewards (shared with Scramble)"
     else:
-        rew_md = rew_h = "None, daily limit reached"
-        foot = f"Daily limit of {GUESS_DAILY_CAP} wins reached, come back tomorrow"
+        rew_md = rew_h = "None, daily reward limit reached"
+        foot = f"Daily reward limit of {GUESS_DAILY_CAP} reached (shared with Scramble), you can still play for fun"
     md = (f"## Correct, {who_md}!\n\n### You guessed the character\n\n---\n\n"
           f"> **{esc(n)}**\n>\n> {esc(tail)}\n\n"
           f"**Time Taken :** {secs:.2f}s\n\n**Reward :** {esc(rew_md)}\n\n---\n\n###### {esc(foot)}")

@@ -93,6 +93,13 @@ CREATE TABLE IF NOT EXISTS scramble_stats (
     earned  INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
+CREATE TABLE IF NOT EXISTS game_daily (
+    user_id INTEGER NOT NULL,
+    day     TEXT NOT NULL,
+    paid    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, day)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS whoami_wins (
     user_id INTEGER NOT NULL,
     day     TEXT NOT NULL,
@@ -768,6 +775,19 @@ async def top_collectors(limit: int = 10):
         "FROM collection c JOIN users u ON u.user_id = c.user_id JOIN characters ch ON ch.char_id = c.char_id "
         "GROUP BY u.user_id ORDER BY uniq DESC, copies DESC, u.user_id LIMIT ?", (limit,)) as cur:
         return await cur.fetchall()
+
+
+# ---------- shared daily reward cap (/whoami + Scramble) ----------
+async def game_reward_add(user_id: int, day: str, cap: int) -> tuple[bool, int]:
+    """Use one paid reward of the day's shared /whoami + Scramble cap.
+    Returns (paid, rewards used today): paid is False once the cap is reached, the game can still be won."""
+    await _db.execute("INSERT OR IGNORE INTO game_daily (user_id, day, paid) VALUES (?,?,0)", (user_id, day))
+    cur = await _db.execute(
+        "UPDATE game_daily SET paid = paid + 1 WHERE user_id=? AND day=? AND paid < ?", (user_id, day, cap))
+    await _db.commit()
+    async with _db.execute("SELECT paid FROM game_daily WHERE user_id=? AND day=?", (user_id, day)) as c:
+        r = await c.fetchone()
+    return cur.rowcount == 1, (r[0] if r else 0)
 
 
 # ---------- /whoami wins and ranks ----------
