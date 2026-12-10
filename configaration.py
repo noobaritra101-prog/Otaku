@@ -8,7 +8,7 @@ UPLOAD_CHAT_ID = -1005946990281     # admin /upload + /edit only work here; memb
 UPLOAD_REWARD_NEX = 50              # Nex paid to a member for every accepted upload
 DB_GROUP = "otaku_db"              # database group: every upload is posted here with the picture (bot must be admin)
 OWNER_ID = 5716292610
-CO_OWNERS = [5583111696, 8338154926, 7964904329, 5822885863]   # same rights as the owner in waifu.py
+CO_OWNERS = [5583111696, 7964904329, 5135583260, 8748582210]   # same rights as the owner in waifu.py
 
 DB_PATH = "otaku_nexus.db"
 BACKUP_GROUP = "otaku_file"        # backup group (without @): bot must be admin with Pin + Delete rights
