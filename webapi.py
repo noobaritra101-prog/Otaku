@@ -28,6 +28,7 @@ from aiohttp import ClientSession, ClientTimeout, web
 
 import ads
 import dbase as db
+import xquest
 from configaration import (
     BOT_TOKEN, CURRENCY_NAME, CURRENCY_SYMBOL, DAILY_AMOUNT, DAILY_BIO_AMOUNT, DROP_MAX_EVERY, DROP_MIN_EVERY, GUESS_DAILY_CAP,
     GUESS_REWARD, GUESS_SECONDS, MINES_DEFAULT, MINES_MAX_BET, MINES_MIN_BET, MINES_MIN_CASHOUT, MINES_RTP,
@@ -558,6 +559,7 @@ async def scramble_solve(request: web.Request):
             await db.scramble_add(uid, secs, reward)            # +1 solved, keeps the fastest time (feeds /topscramble)
         except Exception:
             log.exception("scramble stats failed for %s", uid)
+        await xquest.track(uid, "scramble")                     # one solved puzzle = one round for the quest
         async with db.nex_lock:
             bal = await db.add_nex(uid, reward) if reward else await db.get_nex(uid)
         c = await db.get_character(cid)
@@ -710,6 +712,8 @@ async def adreward_claim(request: web.Request):
             s.pop(k, None)
         s["done"][tier["k"]] = s["done"].get(tier["k"], 0) + 1
         await _adsave(uid, s)
+        if card is not None:                                  # a free character (not the Nex reward) = the web daily quest
+            await xquest.track(uid, "web")
         left = max(0, tier["daily"] - s["done"][tier["k"]])
         if card is None:
             await ads.record("reward", uid, "Nex", amt)
