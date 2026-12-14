@@ -13,8 +13,8 @@ How it works
 /xstore (spend Frost Coin): Nex packs (XSTORE_NEX_RATE Nex per Frost Coin), a random Legendary or a random Mythic
 character of the Christmas sub-rarity. The Frost Coin is taken first and refunded if the reward fails; a sold-out item
 cannot be bought; one purchase per user at a time. The store follows /xq (open while on or paused, closed when off).
-Extra configaration.py overrides: XSTORE_NEX_RATE (3), XSTORE_NEX_PACKS (50, 100, 200), XSTORE_LEGENDARY (600),
-XSTORE_MYTHIC (600). The Christmas sub-rarity is shared with /xchars (XCHARS_SUBS).
+Extra configaration.py overrides: XSTORE_NEX_RATE (3), XSTORE_NEX_PACKS (50, 100, 200), XSTORE_LEGENDARY (210),
+XSTORE_MYTHIC (400). The Christmas sub-rarity is shared with /xchars (XCHARS_SUBS).
 
 Self-contained: imports only dbase, richmsg and configaration at the top (drop is imported lazily, because drop.py
 imports this module).
@@ -79,6 +79,7 @@ XQUEST_START = getattr(cfg, "XQUEST_START", None)       # e.g. "2026-12-15"
 XQUEST_END = getattr(cfg, "XQUEST_END", None)           # e.g. "2027-01-01"
 OFFSET_MIN = int(getattr(cfg, "SHOP_UTC_OFFSET_MIN", 0))
 RICH = bool(getattr(cfg, "RICH_MESSAGES", True))
+XQUEST_IMG = getattr(cfg, "XQUEST_IMG", "https://i.ibb.co/60WyWt8v/file-000000000ddc821081e8378d840ac12b.png")  # picture shown on /xquest ("" = text only)
 NEX = getattr(cfg, "CURRENCY_NAME", "Nex")
 XMAS_URL = str(getattr(cfg, "XMAS_URL", "") or "").strip()      # public address of xmas.html (the mini app)
 SLOT_MAX = int(getattr(cfg, "SLOT_MAX_SPINS", 10))      # the slot target never goes above the spins a user can get
@@ -605,6 +606,14 @@ async def xquest_cmd(m: Message):
     except Exception:
         log.exception("/xquest failed")
         return await _say(m, "Something went wrong", "Try again in a moment.")
+    # picture first: photo + HTML caption (coloured buttons, then plain). Falls back to the text view below.
+    if XQUEST_IMG:
+        for styled in (True, False):
+            try:
+                await m.reply_photo(XQUEST_IMG, caption=html, reply_markup=kb(u.id, ready, styled))
+                return
+            except Exception as e:
+                log.warning("/xquest photo send failed (styled=%s): %s", styled, e)
     # order: rich + coloured buttons, rich + plain, HTML + coloured, HTML + plain
     for rich in ((True, False) if RICH else (False,)):
         for styled in (True, False):
@@ -644,6 +653,17 @@ async def myfrost_cmd(m: Message):
 async def _edit(call: CallbackQuery, uid: int) -> None:
     md, html, ready = await _load_view(uid)
     chat_id, msg_id = call.message.chat.id, call.message.message_id
+    if call.message.photo:                                    # the /xquest picture message: edit its caption
+        for styled in (True, False):
+            try:
+                await call.bot.edit_message_caption(chat_id=chat_id, message_id=msg_id, caption=html,
+                                                    reply_markup=kb(uid, ready, styled))
+                return
+            except Exception as e:
+                if "not modified" in str(e).lower():
+                    return
+                log.debug("/xquest caption edit failed (styled=%s): %s", styled, e)
+        return
     for rich in ((True, False) if RICH else (False,)):
         for styled in (True, False):
             try:
@@ -978,8 +998,8 @@ FROST = FROST_SYMBOL
 NEX_NAME = NEX
 NEX_RATE = int(getattr(cfg, "XSTORE_NEX_RATE", 3))
 NEX_PACKS = tuple(int(x) for x in getattr(cfg, "XSTORE_NEX_PACKS", (50, 100, 200)))
-PRICE_LEGENDARY = int(getattr(cfg, "XSTORE_LEGENDARY", 600))
-PRICE_MYTHIC = int(getattr(cfg, "XSTORE_MYTHIC", 600))
+PRICE_LEGENDARY = int(getattr(cfg, "XSTORE_LEGENDARY", 210))
+PRICE_MYTHIC = int(getattr(cfg, "XSTORE_MYTHIC", 400))
 LEGENDARY, MYTHIC = "Legendary", "Mythic"
 BLANK = "\u2800"                      # Braille blank, keeps empty table cells valid
 POOL_TTL = 30.0
