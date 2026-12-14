@@ -23,6 +23,7 @@ import drop
 import harem
 import logs
 import minigame
+import onlyowner
 import richmsg
 import search
 import webapi
@@ -466,86 +467,7 @@ async def help_cmd(m: Message):
                      f"<b>{escape(BOT_NAME)} help</b>\n\n" + "\n".join(p[1] for p in parts))
 
 
-# ───────────── owner commands ─────────────
-def _growth(today: int, yesterday: int) -> str:
-    diff = today - yesterday
-    if yesterday:
-        return f"{diff:+d} ({diff / yesterday * 100:+.0f}%) vs yesterday"
-    return f"{diff:+d} vs yesterday"
-
-
-async def simple_stats(m: Message):
-    """What everyone sees: total characters and the bot's ping, plain text (no table)."""
-    t0 = time.perf_counter()
-    sent = await m.reply("Checking...")
-    ping = (time.perf_counter() - t0) * 1000
-    text = f"<b>Bot stats</b>\nTotal characters: <b>{await db.count_characters()}</b>\nPing: <b>{ping:.0f} ms</b>"
-    try:
-        await sent.edit_text(text)
-    except TelegramAPIError:
-        await m.reply(text)
-
-
-@router.message(Command("stats"))
-async def stats_cmd(m: Message):
-    """Owner: full stats everywhere. Co-owners: full stats in DM only. Everyone else (and co-owners in groups):
-    total characters and ping."""
-    uid = m.from_user.id if m.from_user else 0
-    full = uid == OWNER_ID or (uid in CO_OWNERS and m.chat.type == ChatType.PRIVATE)
-    if not full:
-        return await simple_stats(m)
-    await owner_stats(m)
-
-
-async def owner_stats(m: Message):
-    s = await db.full_stats()
-    avg = s["copies"] / s["collectors"] if s["collectors"] else 0
-    rar = [(name, s["by_rarity"].get(name, 0)) for name, *_ in RARITIES]
-    rar += [(k, v) for k, v in s["by_rarity"].items() if k not in {n for n, _ in rar}]
-    rar = [(n, c) for n, c in rar if c]
-
-    rows = [
-        ("Users", [
-            ("Total", s["users"]),
-            ("New today", s["users_today"]),
-            ("Growth today", _growth(s["users_today"], s["users_yesterday"])),
-            ("New yesterday", s["users_yesterday"]),
-            ("New last 7 days", s["users_7d"]),
-            ("New last 30 days", s["users_30d"]),
-            ("With characters", s["collectors"]),
-            ("Daily claims, last 24h", s["daily_24h"]),
-        ]),
-        ("Groups", [
-            ("Total", s["chats"]),
-            ("Added today", s["chats_today"]),
-            ("Growth today", _growth(s["chats_today"], s["chats_yesterday"])),
-            ("Added last 7 days", s["chats_7d"]),
-            ("Drops enabled", s["chats_drop_on"]),
-            ("Drops waiting now", s["drops_live"]),
-        ]),
-        ("Characters", [
-            ("Total", s["chars"]),
-            ("Series", s["series"]),
-            ("Added today", s["chars_today"]),
-            ("Added last 7 days", s["chars_7d"]),
-            ("Unique owned by someone", s["owned_unique"]),
-        ]),
-        ("Economy", [
-            ("Copies owned", s["copies"]),
-            ("Average per collector", f"{avg:.1f}"),
-            (f"{CURRENCY_NAME} in circulation", f"{s['nex_total']:,}"),
-            ("Bot admins", s["admins"]),
-        ]),
-    ]
-    md = "## Bot stats\n\n"
-    html = "<b>Bot stats</b>\n(today is the UTC day)\n"
-    for title, items in rows:
-        md += f"**{title}**\n\n| Stat | Value |\n|---|---:|\n" + "\n".join(f"| {esc(k)} | {esc(str(v))} |" for k, v in items) + "\n\n"
-        html += f"\n<b>{title}</b>\n<blockquote>" + "\n".join(f"{escape(k)}: <b>{escape(str(v))}</b>" for k, v in items) + "</blockquote>"
-    if rar:
-        md += "**Characters by rarity**\n\n| Rarity | Count |\n|---|---:|\n" + "\n".join(f"| {esc(n)} | {c} |" for n, c in rar)
-        html += "\n\n<b>Characters by rarity</b>\n<blockquote>" + "\n".join(f"{escape(n)}: <b>{c}</b>" for n, c in rar) + "</blockquote>"
-    await reply_rich(m, md.strip(), html)
+# /stats, /otbroad and /cupload live in onlyowner.py (included in main() below)
 
 
 # ───────────── /rarity (toggle: rarities <-> sub rarities) ─────────────
@@ -648,6 +570,7 @@ async def main():
     dp.message.outer_middleware(drop.DropCounter())
     dp.include_router(backup.router)   # first: /import and /backup must never be swallowed by another handler
     dp.include_router(logs.router)
+    dp.include_router(onlyowner.router)   # /stats, /otbroad, /cupload and the quest admin commands (/xq, /xstats, /xchars)
     dp.include_router(router)
     dp.include_router(minigame.router)
     dp.include_router(xquest.router)

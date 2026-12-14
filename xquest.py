@@ -10,8 +10,9 @@ How it works
 - Frost Coin balance lives next to the quest state (db settings, so the existing backup covers it). The future /xstore
   uses frost_get / frost_add / frost_spend below.
 
-Self-contained: imports only dbase, richmsg and configaration (no import cycles). main.py does
-`import xquest` and `dp.include_router(xquest.router)`.
+Self-contained: imports only dbase, richmsg and configaration (no import cycles).
+- onlyowner.py does `import xquest` and `xquest.attach(router, user=False)` (the admin commands live there).
+- main.py does `import xquest` and `dp.include_router(xquest.router)` (or `xquest.attach(dp)`), for the player commands.
 
 Admin (owner, co-owners, bot admins): /xq on | off | pause, /xstats (full stats) and /xchars (Christmas characters).
   on     quests run normally.
@@ -43,8 +44,17 @@ import dbase as db
 import richmsg
 from richmsg import esc
 
-router = Router()
+router = Router()            # player commands: /xquest, /myfrost
+admin_router = Router()      # admin commands: /xq, /xstats, /xchars (attached from onlyowner.py)
 log = logging.getLogger("otaku.xquest")
+
+
+def attach(parent, *, admin: bool = True, user: bool = True) -> None:
+    """Include the quest routers in `parent` (a Dispatcher or Router). Safe to call twice: a router that is already
+    attached somewhere is skipped, so main.py and onlyowner.py can never clash."""
+    for r, wanted in ((admin_router, admin), (router, user)):
+        if wanted and r.parent_router is None:
+            parent.include_router(r)
 
 # ───────────── config ─────────────
 FROST_NAME = getattr(cfg, "FROST_NAME", "Frost Coin")
@@ -703,7 +713,7 @@ MODE_TEXT = {
 }
 
 
-@router.message(Command("xq"))
+@admin_router.message(Command("xq"))
 async def xq_cmd(m: Message):
     u = m.from_user
     if not u or u.is_bot or not await _is_admin(u.id):
@@ -769,7 +779,7 @@ def stats_view(s: dict) -> tuple[str, str]:
     return "\n\n".join(md), "\n\n".join(html)
 
 
-@router.message(Command("xstats"))
+@admin_router.message(Command("xstats"))
 async def xstats_cmd(m: Message):
     u = m.from_user
     if not u or u.is_bot or not await _is_admin(u.id):
@@ -866,7 +876,7 @@ def _xc_subs(idx: int) -> list[str]:
     return christmas_subs() if idx < 0 else [SUBS[idx][0]]
 
 
-@router.message(Command("xchars"))
+@admin_router.message(Command("xchars"))
 async def xchars_cmd(m: Message):
     u = m.from_user
     if not u or u.is_bot or not await _is_admin(u.id):
@@ -906,7 +916,7 @@ async def xchars_cmd(m: Message):
                 log.warning("/xchars send failed (rich=%s styled=%s): %s", rich, styled, e)
 
 
-@router.callback_query(F.data.startswith("xc:"))
+@admin_router.callback_query(F.data.startswith("xc:"))
 async def xchars_cb(call: CallbackQuery):
     parts = (call.data or "").split(":")
     if len(parts) != 3 or not call.message:
