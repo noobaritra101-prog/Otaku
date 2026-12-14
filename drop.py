@@ -44,7 +44,7 @@ import dbase as db
 import logs
 import richmsg
 import waifu
-import xquest
+import xmas
 from configaration import (
     BIG_RARITIES, CURRENCY_SYMBOL, DROP_ACTIVE_EVENTS, DROP_DUP_NEX, DROP_MAX_EVERY,
     DROP_MIN_EVERY, DROP_MSG_GAP, DROP_QUOTES, DROP_STEP, EVENT_SUBS, RARITIES, RICH_MESSAGES,
@@ -236,7 +236,7 @@ class DropCounter(BaseMiddleware):
             await self._count(event)
         except Exception:
             log.exception("drop counter failed")
-        _spawn(xquest.on_message(event))          # chat quest: never raises, runs beside the handler
+        _spawn(xmas.on_message(event))          # chat quest: never raises, runs beside the handler
         return await handler(event, data)
 
     async def _count(self, m: Message) -> None:
@@ -785,7 +785,7 @@ async def gift_cb(call: CallbackQuery):
         call, c, "Gift sent",
         f"{mention_md(uid, call.from_user.first_name)} gifted **{esc(card_line(c))}** to {mention_md(tid, to_name)}",
         f"{mention(uid, call.from_user.first_name)} gifted {escape(card_line(c))} to {mention(tid, to_name)}")
-    await xquest.on_gift(uid, tid, **xquest.ctx(call))
+    await xmas.on_gift(uid, tid, **xmas.ctx(call))
     logs.log(call.bot, "gift", logs.block(
         "Gift", f"From : {logs.user_link(uid, call.from_user.first_name, call.from_user.username)}",
         f"To : {logs.user_link(tid, to_name)}",
@@ -884,8 +884,8 @@ async def exo_cb(call: CallbackQuery):
         f"{mention_md(bid, call.from_user.first_name)} gave **{esc(card_line(b))}**",
         f"{mention(aid, a_name)} gave {escape(card_line(a))}\n"
         f"{mention(bid, call.from_user.first_name)} gave {escape(card_line(b))}")
-    await xquest.track(aid, "exchange", **xquest.ctx(call))
-    await xquest.track(bid, "exchange", **xquest.ctx(call))
+    await xmas.track(aid, "exchange", **xmas.ctx(call))
+    await xmas.track(bid, "exchange", **xmas.ctx(call))
     logs.log(call.bot, "exo", logs.block(
         "Exchange",
         f"Player 1 : {logs.user_link(aid, a_name)}",

@@ -28,7 +28,7 @@ from aiohttp import ClientSession, ClientTimeout, web
 
 import ads
 import dbase as db
-import xquest
+import xmas
 from configaration import (
     BOT_TOKEN, CURRENCY_NAME, CURRENCY_SYMBOL, DAILY_AMOUNT, DAILY_BIO_AMOUNT, DROP_MAX_EVERY, DROP_MIN_EVERY, GUESS_DAILY_CAP,
     GUESS_REWARD, GUESS_SECONDS, MINES_DEFAULT, MINES_MAX_BET, MINES_MIN_BET, MINES_MIN_CASHOUT, MINES_RTP,
@@ -41,7 +41,7 @@ log = logging.getLogger("otaku.web")
 import configaration as _cfg
 SCRAMBLE_GRID = 3                                                   # 3 x 3 = 9 pieces
 SCRAMBLE_REWARD = getattr(_cfg, "SCRAMBLE_REWARD", 25)              # Nex paid for every solved puzzle
-SCRAMBLE_DAILY_CAP = getattr(_cfg, "SCRAMBLE_DAILY_CAP", 2000)      # max Nex a user can earn from Scramble per day
+SCRAMBLE_DAILY_CAP = GUESS_DAILY_CAP                                # ONE daily Nex cap shared by /whoami and Scramble (db.game_nex_add)
 SCRAMBLE_AD_EVERY = getattr(_cfg, "SCRAMBLE_AD_EVERY", 3)           # the page shows an ad after every N solved puzzles
 SCRAMBLE_MIN_SECS = 4                                               # solved faster than this = rejected
 SCRAMBLE_TTL = 1800                                                 # an unfinished puzzle expires after 30 min
@@ -414,7 +414,8 @@ async def mines_cash(request: web.Request):
 
 # ───────────── scramble (the character picture is cut into pieces, the player swaps / drags them back) ─────────────
 # The server picks the character and the shuffle and keeps it; the client sends its list of swaps, the server replays
-# them and only a really solved puzzle counts. Every solved puzzle pays SCRAMBLE_REWARD Nex up to SCRAMBLE_DAILY_CAP per day,
+# them and only a really solved puzzle counts. Every solved puzzle pays SCRAMBLE_REWARD Nex, counted with /whoami against the
+# one shared daily cap GUESS_DAILY_CAP (db.game_nex_add, UTC day: the last payment is smaller, then nothing),
 # and the page shows an ad after every SCRAMBLE_AD_EVERY puzzles. The NEXT puzzle is chosen in advance (key "nx") and its
 # picture is downloaded into the server cache, so "Next puzzle" opens instantly. Progress lives in settings key scr:<uid>.
 _slocks: dict[int, asyncio.Lock] = {}
@@ -439,6 +440,20 @@ async def _warm_img(app, cid: int) -> None:
         log.warning("warm %s failed: %s", cid, e)
 
 
+def _cap_day() -> str:
+    """The day of the shared /whoami + Scramble Nex cap: the UTC date, the same one minigame.py uses."""
+    return time.strftime("%Y-%m-%d", time.gmtime())
+
+
+async def _earned_today(uid: int) -> int:
+    """Nex earned today from /whoami + Scramble together (a read: game_nex_add with amount 0 pays nothing)."""
+    try:
+        return (await db.game_nex_add(uid, _cap_day(), 0, SCRAMBLE_DAILY_CAP))[1]
+    except Exception:
+        log.exception("shared Nex cap read failed for %s", uid)
+        return 0
+
+
 async def _sload(uid: int) -> dict:
     raw = await db.get_setting(f"scr:{uid}")
     try:
@@ -448,7 +463,7 @@ async def _sload(uid: int) -> dict:
     if s.get("day") != _ad_day():                      # daily counters reset, the ad streak stays
         s["day"], s["earn"] = _ad_day(), 0
     s.setdefault("streak", 0)
-    s.setdefault("earn", 0)
+    s["earn"] = await _earned_today(uid)                # shared with /whoami, so it comes from the database
     g = s.get("g")
     if g and time.time() - g.get("t", 0) > SCRAMBLE_TTL:
         s.pop("g", None)
@@ -552,14 +567,13 @@ async def scramble_solve(request: web.Request):
         show_ad = s["streak"] >= SCRAMBLE_AD_EVERY
         if show_ad:
             s["streak"] = 0
-        reward = max(0, min(SCRAMBLE_REWARD, SCRAMBLE_DAILY_CAP - s["earn"]))
-        s["earn"] += reward
+        reward, s["earn"] = await db.game_nex_add(uid, _cap_day(), SCRAMBLE_REWARD, SCRAMBLE_DAILY_CAP)
         await _ssave(uid, s)
         try:
             await db.scramble_add(uid, secs, reward)            # +1 solved, keeps the fastest time (feeds /topscramble)
         except Exception:
             log.exception("scramble stats failed for %s", uid)
-        await xquest.track(uid, "scramble")                     # one solved puzzle = one round for the quest
+        await xmas.track(uid, "scramble")                     # one solved puzzle = one round for the quest
         async with db.nex_lock:
             bal = await db.add_nex(uid, reward) if reward else await db.get_nex(uid)
         c = await db.get_character(cid)
@@ -713,7 +727,7 @@ async def adreward_claim(request: web.Request):
         s["done"][tier["k"]] = s["done"].get(tier["k"], 0) + 1
         await _adsave(uid, s)
         if card is not None:                                  # a free character (not the Nex reward) = the web daily quest
-            await xquest.track(uid, "web")
+            await xmas.track(uid, "web")
         left = max(0, tier["daily"] - s["done"][tier["k"]])
         if card is None:
             await ads.record("reward", uid, "Nex", amt)

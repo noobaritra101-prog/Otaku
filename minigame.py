@@ -24,7 +24,7 @@ from aiogram.types import (
 
 import dbase as db
 import richmsg
-import xquest
+import xmas
 from richmsg import esc
 from configaration import (
     RICH_MESSAGES, CURRENCY_NAME, CURRENCY_SYMBOL,
@@ -265,7 +265,7 @@ async def _mines_finish(bot, g: MinesGame, kind: str, cleared: bool = False,
     _mines_by_user.pop(g.user_id, None)
     await _mines_edit(bot, g, final=(title, line, balance))
     if kind == "cash" and not (timeout and k < MINES_MIN_CASHOUT and not cleared):
-        await xquest.track(g.user_id, "cashout", bot=bot, chat_id=g.chat_id, thread=g.thread)
+        await xmas.track(g.user_id, "cashout", bot=bot, chat_id=g.chat_id, thread=g.thread)
     return None
 
 
@@ -327,7 +327,7 @@ async def mines_cmd(m: Message, command: CommandObject):
         return
     g.msg_id = sent.message_id
     g.task = asyncio.create_task(_mines_watch(m.bot, g))
-    await xquest.track(u.id, "mines", **xquest.ctx(m))
+    await xmas.track(u.id, "mines", **xmas.ctx(m))
 
 
 @router.callback_query(F.data.startswith("mn:"))
@@ -442,7 +442,7 @@ async def slot_cmd(m: Message):
         undo()
         return await notice(m, "Reward failed", "Your spin was not paid, try again.")
 
-    await xquest.track(u.id, "slot", **xquest.ctx(m))
+    await xmas.track(u.id, "slot", **xmas.ctx(m))
     line = " · ".join(SLOT_SYMBOLS[r] for r in reels)
     got = f"Reward **{reward}** {sym}" if reward else "No reward this time"
     got_h = f"Reward <b>{reward}</b> {sym}" if reward else "No reward this time"
@@ -458,9 +458,10 @@ async def slot_cmd(m: Message):
 # Whoever types the character's name first in the chat within GUESS_SECONDS wins GUESS_REWARD Nex. Wrong guesses
 # are ignored silently (they pass on to other handlers). One game per chat at a time, no cooldown between games.
 # The picture message is NOT edited afterwards: the result is a separate rich reply (heading, quote, time, dividers).
-# Daily cap: GUESS_DAILY_CAP paid wins per user per UTC day, kept in the database (whoami_wins); wins over the cap
-# pay nothing and are not counted. Stats for /topwho (harem.py): whoami_wins (correct guesses), whoami_stats
-# (finished games for the starter and the winner, fastest correct guess).
+# Daily cap: GUESS_DAILY_CAP is a NEX cap per user per UTC day, kept in the database (game_nex_daily, via
+# db.game_nex_add): the full reward, a smaller last payment near the cap, then nothing. The win message shows the
+# Nex earned today against the cap ("Today 150/1500"). Only paid wins count for /topwho (whoami_wins, correct
+# guesses); whoami_stats counts finished games for the starter and the winner and the fastest correct guess.
 # Guesses are plain messages, so BotFather privacy mode must be disabled (same as drops).
 # drop.py and waifu.py import this module, so their helpers are imported inside the functions (no import cycle).
 GROUP_CHATS = {ChatType.GROUP, ChatType.SUPERGROUP}
@@ -584,32 +585,34 @@ async def whoami_win(m: Message):
     secs = max(0.1, round(time.time() - g.started, 2))
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     sym = CURRENCY_SYMBOL
-    paid, today = False, GUESS_DAILY_CAP
+    pay, earned = 0, GUESS_DAILY_CAP                # Nex paid for this win, Nex earned today (after this win)
     try:
         await db.upsert_user(u.id, u.username, u.first_name)
-        paid, today = await db.whoami_win_add(u.id, day, GUESS_DAILY_CAP)
-        if paid:
+        # GUESS_DAILY_CAP is a Nex cap: game_nex_add pays the full reward, a smaller last payment near the cap, or 0
+        pay, earned = await db.game_nex_add(u.id, day, GUESS_REWARD, GUESS_DAILY_CAP)
+        if pay:
             async with db.nex_lock:
-                await db.add_nex(u.id, GUESS_REWARD)
+                await db.add_nex(u.id, pay)
+            await db.whoami_win_add(u.id, day, 10 ** 9)     # a paid win counts for /topwho (wins are no longer capped)
             await db.whoami_best(u.id, secs)
         for pid in {u.id, g.starter_id}:            # a finished game counts for the starter and the winner
             await db.whoami_game_add(pid)
     except Exception:
         log.exception("whoami stats / reward failed for %s", u.id)
-        paid = False
-    qctx = xquest.ctx(m)
-    await xquest.track(u.id, "guess", **qctx)
+        pay = 0
+    qctx = xmas.ctx(m)
+    await xmas.track(u.id, "guess", **qctx)
     for pid in {u.id, g.starter_id}:                # same players the finished-game stats count
-        await xquest.track(pid, "whoami", **(qctx if pid == u.id else {}))
+        await xmas.track(pid, "whoami", **(qctx if pid == u.id else {}))
 
     n, tail = name_tag(c), f"{c['anime']} - {rarity_label(c['rarity'])}"
     who_md = f"[{esc(u.first_name)}](tg://user?id={u.id})"
-    if paid:
-        rew_md, rew_h = f"{GUESS_REWARD} {sym}", f"{GUESS_REWARD} {sym}"
-        foot = f"Today {today}/{GUESS_DAILY_CAP} wins"
+    if pay:
+        rew_md = rew_h = f"{pay:,} {sym}"
+        foot = f"Today {earned:,}/{GUESS_DAILY_CAP:,} {sym}"
     else:
         rew_md = rew_h = "None, daily limit reached"
-        foot = f"Daily limit of {GUESS_DAILY_CAP} wins reached, come back tomorrow"
+        foot = f"Daily limit of {GUESS_DAILY_CAP:,} {sym} reached, come back tomorrow"
     md = (f"## Correct, {who_md}!\n\n### You guessed the character\n\n---\n\n"
           f"> **{esc(n)}**\n>\n> {esc(tail)}\n\n"
           f"**Time Taken :** {secs:.2f}s\n\n**Reward :** {esc(rew_md)}\n\n---\n\n###### {esc(foot)}")

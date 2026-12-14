@@ -1,7 +1,7 @@
 """Otaku Nexus - owner only commands.
 
 Commands here: /otbroad (owner), /cupload (owner, co-owners, bot admins) and /stats (owner, co-owners, bot admins),
-plus the quest admin commands from xquest.py: /xq on|off|pause, /xstats and /xchars (owner, co-owners, bot admins).
+plus the quest admin commands from xmas.py: /xq on|off|pause, /xstats and /xchars (owner, co-owners, bot admins).
 
 /otbroad <mode> [text]   (or reply to a message with /otbroad <mode>)
 
@@ -35,7 +35,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPrevie
 
 import dbase as db
 import waifu
-import xquest
+import xmas
 from configaration import (
     OWNER_ID, CO_OWNERS, RARITIES, RICH_MESSAGES, CURRENCY_NAME,
 )
@@ -43,7 +43,7 @@ from richmsg import esc, send_rich
 
 router = Router()
 log = logging.getLogger("otaku.owner")
-xquest.attach(router, user=False)       # /xq, /xstats, /xchars (the player commands are included from main.py)
+xmas.attach(router, user=False)       # /xq, /xstats, /xchars (the player commands are included from main.py)
 
 # mode -> (forward?, users?, groups?)
 MODES = {

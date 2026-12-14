@@ -21,7 +21,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 import dbase as db
 import richmsg
-import xquest
+import xmas
 from configaration import (
     CO_OWNERS, CURRENCY_NAME, CURRENCY_SYMBOL, OWNER_ID, DROP_ACTIVE_EVENTS, EVENT_SUBS, RARITIES, RICH_MESSAGES,
     SHOP_BANNER, SHOP_PRICES, SHOP_SLOTS, SHOP_SUNDAY_SLOTS, SHOP_UTC_OFFSET_MIN,
@@ -289,7 +289,7 @@ async def shop_cb(call: CallbackQuery):
             st, bal = await db.shop_buy(uid, day, cid)
             if st == "ok":
                 await show_item(call, c, "done")
-                await xquest.track(uid, "shop", **xquest.ctx(call))
+                await xmas.track(uid, "shop", **xmas.ctx(call))
                 return await call.answer("Purchased")
             msg = {
                 "gone": "This card is no longer in your shop.",

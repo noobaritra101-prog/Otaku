@@ -29,7 +29,7 @@ import search
 import webapi
 import shop
 import waifu
-import xquest
+import xmas
 from minigame import fmt_wait
 from richmsg import esc
 from configaration import (
@@ -332,7 +332,7 @@ async def n_give(m: Message, command: CommandObject):
         f"{mention(u)} sent <b>{amount}</b> {CURRENCY_SYMBOL} to {mention(target)}"
     )
     await reply_rich(m, md, html)
-    await xquest.on_nex_send(u.id, target.id, amount, **xquest.ctx(m))
+    await xmas.on_nex_send(u.id, target.id, amount, **xmas.ctx(m))
     logs.log(m.bot, "nex_send", logs.block(
         f"{CURRENCY_NAME} sent",
         f"From : {logs.user_link(u.id, u.first_name, u.username)}",
@@ -397,7 +397,7 @@ async def daily_cmd(m: Message):
         + f"Balance: <b>{balance}</b> {sym}</blockquote>"
     )
     await reply_rich(m, md, html)
-    await xquest.track(u.id, "daily", **xquest.ctx(m))
+    await xmas.track(u.id, "daily", **xmas.ctx(m))
 
 
 # ───────────── /help ─────────────
@@ -415,6 +415,7 @@ HELP_USER = (
     ("rarity", "See the rarity list"),
     ("shop", "Daily character shop"),
     ("xquest", "Daily Frost Coin quests"),
+    ("xstore", "Exchange Frost Coin for Nex or Christmas characters"),
     ("myfrost", "Check your Frost Coin balance"),
     ("oweb", "Open the mini app"),
     ("topplayers", "Top collectors"),
@@ -573,7 +574,7 @@ async def main():
     dp.include_router(onlyowner.router)   # /stats, /otbroad, /cupload and the quest admin commands (/xq, /xstats, /xchars)
     dp.include_router(router)
     dp.include_router(minigame.router)
-    dp.include_router(xquest.router)
+    dp.include_router(xmas.router)         # /xquest, /myfrost, /xstore
     dp.include_router(shop.router)
     dp.include_router(waifu.router)
     dp.include_router(ads.router)
