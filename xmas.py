@@ -37,7 +37,6 @@ XMAS_URL (address of xmas.html, for the /xmas button),
 XCHARS_SUBS (names of the Christmas sub-rarities for /xchars; by default every sub-rarity with "christmas" or "xmas" in its name).
 """
 import asyncio
-import io
 import inspect
 import json
 import logging
@@ -52,7 +51,7 @@ from html import escape
 from aiogram import F, Router
 from aiogram.enums import ChatType
 from aiogram.filters import Command
-from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo
 
 import configaration as cfg
 import dbase as db
@@ -80,7 +79,6 @@ XQUEST_START = getattr(cfg, "XQUEST_START", None)       # e.g. "2026-12-15"
 XQUEST_END = getattr(cfg, "XQUEST_END", None)           # e.g. "2027-01-01"
 OFFSET_MIN = int(getattr(cfg, "SHOP_UTC_OFFSET_MIN", 0))
 RICH = bool(getattr(cfg, "RICH_MESSAGES", True))
-XQUEST_IMG = getattr(cfg, "XQUEST_IMG", "https://i.ibb.co/60WyWt8v/file-000000000ddc821081e8378d840ac12b.png")  # picture shown on /xquest ("" = text only)
 NEX = getattr(cfg, "CURRENCY_NAME", "Nex")
 XMAS_URL = str(getattr(cfg, "XMAS_URL", "") or "").strip()      # public address of xmas.html (the mini app)
 XMAS_LINK = str(getattr(cfg, "XMAS_LINK", "https://t.me/Otakunx_bot/xmas") or "").strip()   # Mini App direct link, works in groups too
@@ -600,53 +598,6 @@ async def _say(m: Message, title: str, text: str) -> None:
     await m.reply(html)
 
 
-# ───────────── /xquest picture ─────────────
-_img: dict = {"fid": None, "data": None}      # cached Telegram file_id (fast) and downloaded bytes (fallback)
-
-
-async def _fetch_img() -> bytes:
-    """Download the picture ourselves (Telegram often cannot fetch image-host links or rejects big files),
-    shrink it to a light JPEG when Pillow is installed."""
-    import aiohttp
-    hdr = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
-    async with aiohttp.ClientSession(headers=hdr, timeout=aiohttp.ClientTimeout(total=25)) as s:
-        async with s.get(XQUEST_IMG) as r:
-            r.raise_for_status()
-            raw = await r.read()
-    try:
-        from PIL import Image
-        im = Image.open(io.BytesIO(raw)).convert("RGB")
-        im.thumbnail((1280, 1280))
-        out = io.BytesIO()
-        im.save(out, "JPEG", quality=85, optimize=True)
-        return out.getvalue()
-    except Exception as e:
-        log.warning("xquest image not resized (%s); sending original %s bytes", e, len(raw))
-        return raw
-
-
-async def _reply_quest_photo(m: Message, caption: str, markup) -> None:
-    """Send the /xquest picture. Order: cached file_id, the link, then our own download. Raises if all fail."""
-    for src in (_img["fid"], XQUEST_IMG):
-        if not src:
-            continue
-        try:
-            sent = await m.reply_photo(src, caption=caption, reply_markup=markup)
-            _img["fid"] = sent.photo[-1].file_id
-            return
-        except Exception as e:
-            was_fid = src == _img["fid"]
-            if was_fid:
-                _img["fid"] = None
-            log.warning("/xquest photo by %s failed: %s", "file_id" if was_fid else "link", e)
-    if _img["data"] is None:
-        _img["data"] = await _fetch_img()
-    sent = await m.reply_photo(BufferedInputFile(_img["data"], filename="xquest.jpg"),
-                               caption=caption, reply_markup=markup)
-    _img["fid"] = sent.photo[-1].file_id
-
-
-
 @router.message(Command("xquest"))
 async def xquest_cmd(m: Message):
     u = m.from_user
@@ -661,14 +612,6 @@ async def xquest_cmd(m: Message):
     except Exception:
         log.exception("/xquest failed")
         return await _say(m, "Something went wrong", "Try again in a moment.")
-    # picture first: photo + HTML caption (coloured buttons, then plain). Falls back to the text view below.
-    if XQUEST_IMG:
-        for styled in (True, False):
-            try:
-                await _reply_quest_photo(m, html, kb(u.id, ready, styled))
-                return
-            except Exception as e:
-                log.warning("/xquest photo send failed (styled=%s): %s", styled, e)
     # order: rich + coloured buttons, rich + plain, HTML + coloured, HTML + plain
     for rich in ((True, False) if RICH else (False,)):
         for styled in (True, False):
