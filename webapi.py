@@ -3,6 +3,7 @@
   GET /                    the website (web/index.html)
   GET /api/overview        stats, rarities, shop and game settings (so the site always matches configaration.py)
   GET /api/collection      the owner's cards: [id, name, series, rarity, sub rarity, copies, media p|v|a]
+  GET/POST /api/xmas/*     the Christmas mini app (xmas.html): state, claim, buy (logic in xmas.py)
   GET /api/img/<char id>   the card's picture / video, streamed from Telegram (only for cards the owner owns,
                            the bot token never leaves the server)
   GET /logo.png            the logo, fetched once from LOGO_URL and cached
@@ -739,6 +740,48 @@ async def adreward_claim(request: web.Request):
                                   "left": left, "tier": tier["k"]})
 
 
+# ───────────── Christmas event (xmas.html; the logic lives in xmas.py) ─────────────
+XMAS_CLOSED = "The Christmas event is not running right now."
+XMAS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web", "xmas.html")
+
+
+async def xmas_page(request: web.Request):
+    if not os.path.exists(XMAS_FILE):
+        return web.Response(text="Put xmas.html in the web folder next to webapi.py.", status=404)
+    return web.FileResponse(XMAS_FILE, headers={"Cache-Control": "no-cache"})
+
+
+async def xmas_state(request: web.Request):
+    uid = await _need_user(request)
+    data = await xmas.web_state(uid)
+    if data is None:
+        raise ApiError(403, XMAS_CLOSED)
+    return web.json_response(data)
+
+
+async def xmas_claim(request: web.Request):
+    uid = await _need_user(request)
+    data = await xmas.web_claim(uid)
+    if data is None:
+        raise ApiError(403, XMAS_CLOSED)
+    return web.json_response(data)
+
+
+async def xmas_buy(request: web.Request):
+    uid = await _need_user(request)
+    key = str((await _body(request)).get("key") or "")
+    status, data = await xmas.web_buy(uid, key, bot=request.app.get("bot"))
+    if status == "ok":
+        return web.json_response(data)
+    name = xmas.FROST_NAME
+    errors = {"unknown": (400, "Bad request."), "closed": (403, XMAS_CLOSED),
+              "busy": (429, "One moment..."), "empty": (409, "Sold out right now."),
+              "poor": (400, f"Not enough {name}. You have {data.get('balance', 0):,}."),
+              "error": (500, f"Something went wrong. Your {name} was not spent.")}
+    code, msg = errors.get(status, (400, "Could not exchange."))
+    raise ApiError(code, msg)
+
+
 async def start(bot) -> web.AppRunner | None:
     """Start the web server inside the bot process. Never raises: the bot must run even if the web part fails."""
     try:
@@ -755,6 +798,9 @@ async def start(bot) -> web.AppRunner | None:
             web.post("/api/mines/open", mines_open), web.post("/api/mines/cash", mines_cash),
             web.get("/api/scramble/state", scramble_state), web.post("/api/scramble/new", scramble_new),
             web.post("/api/scramble/solve", scramble_solve),
+            web.get("/xmas", xmas_page), web.get("/xmas.html", xmas_page),
+            web.get("/api/xmas/state", xmas_state), web.post("/api/xmas/claim", xmas_claim),
+            web.post("/api/xmas/buy", xmas_buy),
             web.get("/api/img/{cid}", picture),
         ])
         runner = web.AppRunner(app)

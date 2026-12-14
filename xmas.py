@@ -21,6 +21,11 @@ imports this module).
 - onlyowner.py does `import xmas` and `xmas.attach(router, user=False)` (the admin commands live there).
 - main.py does `import xmas` and `dp.include_router(xmas.router)` (or `xmas.attach(dp)`): /xquest, /myfrost, /xstore.
 
+/xmas opens the Christmas mini app (xmas.html). The page talks to webapi.py: GET /api/xmas/state, POST /api/xmas/claim,
+POST /api/xmas/buy. The logic for all three lives here (web_state, web_claim, web_buy), so the chat commands and the
+mini app share one balance, one quest set and one stock.
+Set XMAS_URL in configaration.py to the public address of xmas.html (e.g. "https://yoursite.netlify.app/xmas.html").
+
 Admin (owner, co-owners, bot admins): /xq on | off | pause, /xstats (full stats) and /xchars (Christmas characters).
   on     quests run normally.
   pause  progress is frozen (nothing new is counted) but players can still see and claim what they finished.
@@ -28,6 +33,7 @@ Admin (owner, co-owners, bot admins): /xq on | off | pause, /xstats (full stats)
 
 Optional configaration.py overrides (all have defaults here): FROST_NAME, FROST_SYMBOL, QUEST_REWARD, QUEST_COUNT,
 XQUEST_START / XQUEST_END ("YYYY-MM-DD", inclusive; leave unset to always run),
+XMAS_URL (address of xmas.html, for the /xmas button),
 XCHARS_SUBS (names of the Christmas sub-rarities for /xchars; by default every sub-rarity with "christmas" or "xmas" in its name).
 """
 import asyncio
@@ -45,7 +51,7 @@ from html import escape
 from aiogram import F, Router
 from aiogram.enums import ChatType
 from aiogram.filters import Command
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo
 
 import configaration as cfg
 import dbase as db
@@ -74,6 +80,7 @@ XQUEST_END = getattr(cfg, "XQUEST_END", None)           # e.g. "2027-01-01"
 OFFSET_MIN = int(getattr(cfg, "SHOP_UTC_OFFSET_MIN", 0))
 RICH = bool(getattr(cfg, "RICH_MESSAGES", True))
 NEX = getattr(cfg, "CURRENCY_NAME", "Nex")
+XMAS_URL = str(getattr(cfg, "XMAS_URL", "") or "").strip()      # public address of xmas.html (the mini app)
 SLOT_MAX = int(getattr(cfg, "SLOT_MAX_SPINS", 10))      # the slot target never goes above the spins a user can get
 
 MSG_GAP = 3.0           # seconds between two counted chat messages from the same user (stops spam farming)
@@ -1264,6 +1271,110 @@ async def xstore_cb(call: CallbackQuery):
     except Exception:
         log.exception("/xstore callback failed (%s)", call.data)
         await call.answer("Something went wrong.", show_alert=True)
+
+
+# ───────────── mini app (webapi.py serves /api/xmas/*; the page is xmas.html) ─────────────
+# These return plain data (or a status string). webapi.py turns a status into an HTTP error, so this module never
+# imports webapi (webapi imports this module).
+def web_shop_rows(pool: dict[str, list]) -> list[dict]:
+    rows = []
+    for it in ITEMS.values():
+        if it.kind == "nex":
+            rows.append({"key": it.key, "label": it.label, "desc": f"{NEX_NAME} pack", "cost": it.cost,
+                         "icon": "coins", "stock": True})
+        else:
+            rows.append({"key": it.key, "label": f"Random {it.rarity}", "desc": f"A Christmas {it.rarity} character",
+                         "cost": it.cost, "icon": "gem" if it.rarity == LEGENDARY else "crown",
+                         "stock": in_stock(it, pool), "wide": True})
+    return rows
+
+
+async def web_state(uid: int) -> dict | None:
+    """Everything the page needs in one call. None while the event is off (webapi answers 403)."""
+    await _ensure_mode()
+    if not can_view():
+        return None
+    await _flush_messages(uid)                                # count batched chat messages before showing progress
+    async with _lock:
+        st = await _state(uid)
+        bal = await _bal_get(uid)
+        quests = [{"key": k, "label": label(k, t), "prog": min(p, t), "target": t, "claimed": bool(c)}
+                  for k, t, p, c, *_ in st["q"]]
+    return {"frost": bal, "reward": QUEST_REWARD, "resetIn": seconds_to_reset(), "paused": _mode == "pause",
+            "quests": quests, "shop": web_shop_rows(await pools())}
+
+
+async def web_claim(uid: int) -> dict | None:
+    """Pay every finished quest, same as the Claim button in /xquest. None while the event is off."""
+    await _ensure_mode()
+    if not can_view():
+        return None
+    n, gain, bal = await claim(uid)
+    return {"frost": bal, "gain": gain, "claimed": n}
+
+
+async def _dm_card(bot, uid: int, c) -> None:
+    """The mini app cannot show the picture, so the won character is sent to the player's private chat. Best effort."""
+    if bot is None:
+        return
+    import drop                                               # lazy: drop.py imports this module
+    md, html = card_view(c)
+    if RICH:
+        try:
+            await richmsg.send_rich(bot, uid, md, media=drop.card_media(c))
+            return
+        except Exception as e:
+            log.warning("mini app card (rich) failed: %s", e)
+    try:
+        await bot.send_message(uid, html)
+    except Exception as e:
+        log.warning("mini app card failed: %s", e)
+
+
+async def web_buy(uid: int, key: str, bot=None) -> tuple[str, dict]:
+    """(status, data) with status ok | poor | empty | closed | busy | error | unknown."""
+    await _ensure_mode()
+    item = ITEMS.get(key)
+    if not item:
+        return "unknown", {}
+    if not can_view():
+        return "closed", {}
+    if uid in _busy:
+        return "busy", {}
+    _busy.add(uid)
+    try:
+        status, info = await buy(uid, key)
+    finally:
+        _busy.discard(uid)
+    if status != "ok":
+        return status, info
+    card = info.get("card")
+    if item.kind == "nex":
+        msg = f"You received {item.label}"
+    else:
+        name = str(card["name"]) if card is not None else item.label
+        msg = f"You got {name}! It was sent to your chat with the bot."
+        await _dm_card(bot, uid, card)
+    return "ok", {"frost": info["balance"], "message": msg, "shop": web_shop_rows(await pools())}
+
+
+@router.message(Command("xmas"))
+async def xmas_cmd(m: Message):
+    u = m.from_user
+    if not u or u.is_bot:
+        return
+    await _ensure_mode()
+    if not can_view():
+        return await _say(m, "Christmas", "The Christmas event is not running right now.")
+    if not XMAS_URL:
+        return await _say(m, "Christmas", "The Christmas page is not set up yet. Try /xquest and /xstore for now.")
+    if m.chat.type != ChatType.PRIVATE:                       # Telegram only allows web_app buttons in private chats
+        return await _say(m, "Christmas", "Open this in a private chat with the bot, or use /xquest and /xstore here.")
+    kb_ = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Open Christmas", web_app=WebAppInfo(url=XMAS_URL))]])
+    try:
+        await m.reply(f"<b>Christmas event</b>\nQuests and the {escape(FROST_NAME)} store, in one place.", reply_markup=kb_)
+    except Exception:
+        log.exception("/xmas failed")
 
 
 def ctx(ev) -> dict:

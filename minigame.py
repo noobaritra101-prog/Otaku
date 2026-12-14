@@ -47,26 +47,30 @@ def topic_id(m: Message) -> int | None:
     return m.message_thread_id if m.is_topic_message else None
 
 
-async def rich_reply_to(bot, chat_id: int, msg_id: int, thread: int | None, md: str, html: str) -> None:
+async def rich_reply_to(bot, chat_id: int, msg_id: int, thread: int | None, md: str, html: str,
+                        reply_markup: InlineKeyboardMarkup | None = None) -> None:
     """Rich message replying to a given message id, HTML fallback."""
     if RICH_MESSAGES:
         try:
             kw = {"reply_to_message_id": msg_id} if _RICH_CAN_REPLY else {}
+            if reply_markup:
+                kw["reply_markup"] = reply_markup
             await richmsg.send_rich(bot, chat_id, md, message_thread_id=thread, **kw)
             return
         except Exception as e:
             log.warning("rich reply failed in chat %s, using HTML fallback: %s", chat_id, e)
     await bot.send_message(
-        chat_id, html, message_thread_id=thread,
+        chat_id, html, message_thread_id=thread, reply_markup=reply_markup,
         reply_parameters=ReplyParameters(message_id=msg_id, allow_sending_without_reply=True))
 
 
-async def notice(m: Message, title: str, text: str) -> None:
+async def notice(m: Message, title: str, text: str, reply_markup: InlineKeyboardMarkup | None = None) -> None:
     """Short rich notice (heading + quote) replying to the command."""
     await rich_reply_to(
         m.bot, m.chat.id, m.message_id, topic_id(m),
         f"### {esc(title)}\n\n> {esc(text)}",
-        f"<b>{escape(title)}</b>\n<blockquote>{escape(text)}</blockquote>")
+        f"<b>{escape(title)}</b>\n<blockquote>{escape(text)}</blockquote>",
+        reply_markup=reply_markup)
 
 
 def fmt_wait(sec: int) -> str:
@@ -478,6 +482,20 @@ class GuessGame:
     started: float = field(default_factory=time.time)
     done: bool = False
     task: asyncio.Task | None = None
+    link: str | None = None                 # t.me link to the guess post (for the Check button)
+
+
+def _post_link(m: Message, msg_id: int) -> str | None:
+    """t.me link to a message in this group (public username, else the private /c/ form)."""
+    thread = topic_id(m)
+    if m.chat.username:
+        base = f"https://t.me/{m.chat.username}"
+    else:
+        cid = str(m.chat.id)
+        if not cid.startswith("-100"):          # basic groups have no message links
+            return None
+        base = f"https://t.me/c/{cid[4:]}"
+    return f"{base}/{thread}/{msg_id}" if thread else f"{base}/{msg_id}"
 
 
 _guess_games: dict[int, GuessGame] = {}     # chat id -> running game
@@ -510,7 +528,11 @@ async def whoami_cmd(m: Message):
         return
     cid = m.chat.id
     if cid in _guess_games or cid in _guess_busy:
-        return await notice(m, "Who am I", "A game is already running here.")
+        g = _guess_games.get(cid)
+        kb = None
+        if g and g.link:                            # Check button jumps to the running guess post
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Check", url=g.link)]])
+        return await notice(m, "Who am I", "A game is already running here.", reply_markup=kb)
 
     _guess_busy.add(cid)
     try:
@@ -552,6 +574,7 @@ async def whoami_cmd(m: Message):
                 log.warning("whoami send failed in %s (card %s): %s", cid, c["char_id"], e)
                 return await notice(m, "Something went wrong", "Try again in a moment.")
         g = GuessGame(chat_id=cid, thread=topic_id(m), msg_id=msg.message_id, char=c, starter_id=m.from_user.id)
+        g.link = _post_link(m, msg.message_id)
         _guess_games[cid] = g
         _guess_last[cid] = c["char_id"]
         g.task = asyncio.create_task(_guess_timeout(m.bot, g))
