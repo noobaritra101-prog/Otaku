@@ -37,6 +37,7 @@ XMAS_URL (address of xmas.html, for the /xmas button),
 XCHARS_SUBS (names of the Christmas sub-rarities for /xchars; by default every sub-rarity with "christmas" or "xmas" in its name).
 """
 import asyncio
+import io
 import inspect
 import json
 import logging
@@ -51,7 +52,7 @@ from html import escape
 from aiogram import F, Router
 from aiogram.enums import ChatType
 from aiogram.filters import Command
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo
 
 import configaration as cfg
 import dbase as db
@@ -82,6 +83,12 @@ RICH = bool(getattr(cfg, "RICH_MESSAGES", True))
 XQUEST_IMG = getattr(cfg, "XQUEST_IMG", "https://i.ibb.co/60WyWt8v/file-000000000ddc821081e8378d840ac12b.png")  # picture shown on /xquest ("" = text only)
 NEX = getattr(cfg, "CURRENCY_NAME", "Nex")
 XMAS_URL = str(getattr(cfg, "XMAS_URL", "") or "").strip()      # public address of xmas.html (the mini app)
+XMAS_LINK = str(getattr(cfg, "XMAS_LINK", "https://t.me/Otakunx_bot/xmas") or "").strip()   # Mini App direct link, works in groups too
+
+
+def app_row() -> list:
+    """One row with the Mini App button (empty when XMAS_LINK is blank). Works in groups and DMs."""
+    return [[InlineKeyboardButton(text="Open Mini App", url=XMAS_LINK)]] if XMAS_LINK else []
 SLOT_MAX = int(getattr(cfg, "SLOT_MAX_SPINS", 10))      # the slot target never goes above the spins a user can get
 
 MSG_GAP = 3.0           # seconds between two counted chat messages from the same user (stops spam farming)
@@ -558,6 +565,7 @@ def kb(uid: int, ready: int, styled: bool = True) -> InlineKeyboardMarkup:
     rows = []
     if ready:
         rows.append([b(f"Claim {ready * QUEST_REWARD} {FROST_SYMBOL}", f"xq:{uid}:c", "success")])
+    rows += app_row()
     rows.append([b("Refresh", f"xq:{uid}:r", "primary"), b("Close", f"xq:{uid}:x", "danger")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -592,6 +600,53 @@ async def _say(m: Message, title: str, text: str) -> None:
     await m.reply(html)
 
 
+# ───────────── /xquest picture ─────────────
+_img: dict = {"fid": None, "data": None}      # cached Telegram file_id (fast) and downloaded bytes (fallback)
+
+
+async def _fetch_img() -> bytes:
+    """Download the picture ourselves (Telegram often cannot fetch image-host links or rejects big files),
+    shrink it to a light JPEG when Pillow is installed."""
+    import aiohttp
+    hdr = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
+    async with aiohttp.ClientSession(headers=hdr, timeout=aiohttp.ClientTimeout(total=25)) as s:
+        async with s.get(XQUEST_IMG) as r:
+            r.raise_for_status()
+            raw = await r.read()
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(raw)).convert("RGB")
+        im.thumbnail((1280, 1280))
+        out = io.BytesIO()
+        im.save(out, "JPEG", quality=85, optimize=True)
+        return out.getvalue()
+    except Exception as e:
+        log.warning("xquest image not resized (%s); sending original %s bytes", e, len(raw))
+        return raw
+
+
+async def _reply_quest_photo(m: Message, caption: str, markup) -> None:
+    """Send the /xquest picture. Order: cached file_id, the link, then our own download. Raises if all fail."""
+    for src in (_img["fid"], XQUEST_IMG):
+        if not src:
+            continue
+        try:
+            sent = await m.reply_photo(src, caption=caption, reply_markup=markup)
+            _img["fid"] = sent.photo[-1].file_id
+            return
+        except Exception as e:
+            was_fid = src == _img["fid"]
+            if was_fid:
+                _img["fid"] = None
+            log.warning("/xquest photo by %s failed: %s", "file_id" if was_fid else "link", e)
+    if _img["data"] is None:
+        _img["data"] = await _fetch_img()
+    sent = await m.reply_photo(BufferedInputFile(_img["data"], filename="xquest.jpg"),
+                               caption=caption, reply_markup=markup)
+    _img["fid"] = sent.photo[-1].file_id
+
+
+
 @router.message(Command("xquest"))
 async def xquest_cmd(m: Message):
     u = m.from_user
@@ -610,7 +665,7 @@ async def xquest_cmd(m: Message):
     if XQUEST_IMG:
         for styled in (True, False):
             try:
-                await m.reply_photo(XQUEST_IMG, caption=html, reply_markup=kb(u.id, ready, styled))
+                await _reply_quest_photo(m, html, kb(u.id, ready, styled))
                 return
             except Exception as e:
                 log.warning("/xquest photo send failed (styled=%s): %s", styled, e)
@@ -1105,6 +1160,7 @@ def main_kb(uid: int, balance: int, pool: dict[str, list], styled: bool = True) 
         can = balance >= it.cost
         rows.append([InlineKeyboardButton(text=f"{it.label} · {it.cost:,} {FROST}", callback_data=f"xs:{uid}:i:{it.key}",
                                           **({"style": "primary"} if styled and can else {}))])
+    rows += app_row()
     rows.append([InlineKeyboardButton(text="Close", callback_data=f"xs:{uid}:x",
                                       **({"style": "danger"} if styled else {}))])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -1386,11 +1442,13 @@ async def xmas_cmd(m: Message):
     await _ensure_mode()
     if not can_view():
         return await _say(m, "Christmas", "The Christmas event is not running right now.")
-    if not XMAS_URL:
+    if XMAS_LINK:                                             # Mini App direct link: same button in groups and DMs
+        btn = InlineKeyboardButton(text="Open Christmas", url=XMAS_LINK)
+    elif XMAS_URL and m.chat.type == ChatType.PRIVATE:        # old way: web_app buttons only work in private chats
+        btn = InlineKeyboardButton(text="Open Christmas", web_app=WebAppInfo(url=XMAS_URL))
+    else:
         return await _say(m, "Christmas", "The Christmas page is not set up yet. Try /xquest and /xstore for now.")
-    if m.chat.type != ChatType.PRIVATE:                       # Telegram only allows web_app buttons in private chats
-        return await _say(m, "Christmas", "Open this in a private chat with the bot, or use /xquest and /xstore here.")
-    kb_ = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Open Christmas", web_app=WebAppInfo(url=XMAS_URL))]])
+    kb_ = InlineKeyboardMarkup(inline_keyboard=[[btn]])
     try:
         await m.reply(f"<b>Christmas event</b>\nQuests and the {escape(FROST_NAME)} store, in one place.", reply_markup=kb_)
     except Exception:
